@@ -1,0 +1,28 @@
+# 数据库（含真实账号、消息）
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Python
+__pycache__/
+*.pyc
+
+# 本地配置
+.env
+*.local.py
+
+# 编辑器
+.vscode/
+.idea/
+
+# 系统
+.DS_Store
+Thumbs.db
+# 内部交接 / 运维笔记（含真域名、真账号名，不进开源仓库）
+HANDOFF-*.md
+*内部*.md
+
+# 备份
+*.bak
+*.bak-*

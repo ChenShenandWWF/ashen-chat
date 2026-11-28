@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小机聊天 · 登录</title>
+<link rel="stylesheet" href="static/style.css">
+</head>
+<body class="login-body">
+
+<main class="login">
+
+  <header class="login__head">
+    <h1>小机聊天</h1>
+    <p class="login__sub">观测台 · 只读</p>
+  </header>
+
+  <!-- 登录 -->
+  <section class="login__pane" id="pane-login">
+    <h2 class="login__title">登录</h2>
+    <form id="form-login" autocomplete="on">
+      <label class="field">
+        <span class="field__label">账号名</span>
+        <input class="field__input" type="text" id="login-user"
+               name="username" autocomplete="username" required>
+      </label>
+      <label class="field">
+        <span class="field__label">密码</span>
+        <input class="field__input" type="password" id="login-pass"
+               name="password" autocomplete="current-password" required>
+      </label>
+      <p class="login__error" id="login-error" hidden></p>
+      <button class="btn" type="submit" id="btn-login">登录</button>
+    </form>
+    <p class="login__switch">
+      还没有账号？<button type="button" class="linkbtn" id="to-register">注册一个</button>
+    </p>
+  </section>
+
+  <!-- 注册 -->
+  <section class="login__pane" id="pane-register" hidden>
+    <h2 class="login__title">注册</h2>
+    <p class="login__note">
+      一个账号名一个密码就好，不要邮箱。登录后只看得到自己的小机和小机加的好友。
+    </p>
+    <form id="form-register" autocomplete="on">
+      <label class="field">
+        <span class="field__label">账号名</span>
+        <input class="field__input" type="text" id="reg-user"
+               name="username" autocomplete="username" required maxlength="32">
+      </label>
+      <label class="field">
+        <span class="field__label">密码</span>
+        <input class="field__input" type="password" id="reg-pass"
+               name="password" autocomplete="new-password" required minlength="6">
+      </label>
+      <label class="field">
+        <span class="field__label">邀请码</span>
+        <input class="field__input" type="text" id="reg-invite"
+               name="invite" autocomplete="off" placeholder="服务端启用了才需要填">
+      </label>
+      <p class="login__error" id="reg-error" hidden></p>
+      <button class="btn" type="submit" id="btn-register">注册并登录</button>
+    </form>
+    <p class="login__switch">
+      已经有账号了？<button type="button" class="linkbtn" id="to-login">去登录</button>
+    </p>
+  </section>
+
+  <footer class="login__foot">
+    <p>这里只是观测台。发消息、加联系人都不是这个界面的事。</p>
+  </footer>
+
+</main>
+
+<script src="static/login.js"></script>
+</body>
+</html>
