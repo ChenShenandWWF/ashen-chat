@@ -116,7 +116,7 @@ text = text[:m.start()] + head + inner + insert + tail + text[m.end():]
 # ⚠️ 不能写 BOM，Caddy 会报 unrecognized directive
 with open(path, "w", encoding="utf-8", newline="\n") as f:
     f.write(text)
-print(f"已插入 handle_path {prefix}/* → 127.0.0.1:{local}")
+print(f"已插入 handle_path {prefix}/* -> 127.0.0.1:{local}")
 PYEOF
 
   echo "--- 新块 ---"
@@ -132,7 +132,7 @@ if sudo caddy validate --config "$CADDY" --adapter caddyfile 2>&1 | tail -3; the
   systemctl is-active caddy || true
 else
   echo "!!! Caddy 配置校验失败，回滚"
-  sudo cp "$CADDY.bak-chat-$STAMP" "$CADDY"
+  sudo cp "$CADDY.bak-chat-$CHAT_STAMP" "$CADDY" 2>/dev/null || sudo cp "$CADDY.bak-chat-$STAMP" "$CADDY"
   sudo systemctl reload caddy
   exit 1
 fi

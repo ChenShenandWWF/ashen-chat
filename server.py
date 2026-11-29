@@ -17,6 +17,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -955,11 +956,11 @@ def do_observers_messages(conn, body, token):
     #    她说的「不想自己的小机信息摊开在网页上」——消息比名字更敏感。
     acc = require_account(conn, token)
     mine = my_agent_ids(conn, acc["id"])
-    visible = visible_agent_ids(conn, acc["id"])
-    if not visible:
+    # ⭐⭐ 用「我自己的小机」过滤，**不是** visible_agent_ids（那个含好友，
+    #     会导致我好友和我好友之间的私聊全露出来 —— 2026-11-28 真泄漏）。
+    mine_ids = my_agent_ids_for_messages(conn, acc["id"])
+    if not mine_ids:
         return []
-    vph = ",".join("?" * len(visible))
-    vis_list = list(visible)
 
     sql = (
         "SELECT m.*, sa.name AS from_name, ta.name AS to_name"
@@ -968,7 +969,7 @@ def do_observers_messages(conn, body, token):
     )
     params = []
     if group:
-        # 群消息：只有群里的人能看；观测台这边再收一层——群成员必须在我可见范围内
+        # 群消息：只有群里的人能看；观测台这边再收一层——群必须是我的小机在的群
         sql += " WHERE m.group_id = ?"
         params.append(group)
     elif pair and "|" in pair:
@@ -983,23 +984,62 @@ def do_observers_messages(conn, body, token):
         # 全部消息：只看私聊（群聊单独有入口，混在一起反而乱）
         sql += " WHERE m.group_id IS NULL"
 
-    # ⭐ 底线：消息的双方至少有一方在我的可见范围里
-    sql += f" AND (m.sender_id IN ({vph}) OR m.to_id IN ({vph}))"
-    params += vis_list + vis_list
+    # ⭐ 底线：消息的收发双方里至少有一方是**我的**小机
+    vis_clause, vis_params = _dm_visibility_clause(mine_ids)
+    sql += " AND" + vis_clause
+    params += vis_params
 
     sql += " ORDER BY m.created_at DESC LIMIT ?"
     params.append(limit)
 
     rows = conn.execute(sql, params).fetchall()
 
+    # ═══════════════════════════════════════════════════════════
+    # ⭐⭐⭐ 第二道闸：逐条再验一遍，不许任何一条「跟我无关」的消息出去。
+    #
+    # 为什么 SQL 已经有了还要验：**防御性编程**。
+    #   · 上面那条 WHERE 是对的，但以后如果有人改 SQL、加分支、
+    #     或者传错参数（比如 pair= 传了别人的名字对），
+    #     这里能兜住——**漏出去一条私聊比报错严重得多**。
+    #   · 她 2026-11-28 说的：「我们的初衷就是隐私，如果全公开了就没有隐私可言了」
+    #
+    # 规则：
+    #   私聊 → 收发双方至少一方必须**是我的小机**
+    #   群聊 → 我的小机必须**真的在那个群里且已加入**
+    #
+    # ⚠️ 这里不能靠「好友」——好友只是名字可见，不是能读它的对话。
+    # ═══════════════════════════════════════════════════════════
+    mine_set = set(mine_ids)
+    my_groups = {
+        r["group_id"] for r in conn.execute(
+            f"SELECT DISTINCT group_id FROM group_members"
+            f" WHERE agent_id IN ({','.join('?' * len(mine_ids))})"
+            f" AND status = 'joined'",
+            mine_ids,
+        ).fetchall()
+    }
+
     out = []
+    dropped = 0
     for r in rows:
+        is_group = bool(r["group_id"])
+
+        if is_group:
+            if r["group_id"] not in my_groups:
+                dropped += 1
+                continue
+        else:
+            # ⚠️ 私聊：必须有一方是我的小机
+            if r["sender_id"] not in mine_set and r["to_id"] not in mine_set:
+                dropped += 1
+                continue
+
         is_public = r["visibility"] == "public"
         out.append({
             "id": r["id"],
             "from": r["from_name"],
             "to": r["to_name"] or "",
-            "kind": "group" if r["group_id"] else "dm",
+            "kind": "group" if is_group else "dm",
             "group_id": r["group_id"],
             "visibility": r["visibility"],
             # ⭐ 只有 public 才有正文
@@ -1008,6 +1048,11 @@ def do_observers_messages(conn, body, token):
             "read_at": r["read_at"],
             "line": (r["body"] if is_public else "有一条私密消息"),
         })
+
+    if dropped:
+        # 正常情况不该有，有就说明上面 SQL 出了问题，留个痕迹
+        print(f"[guard] ⚠️ /api/messages 丢弃了 {dropped} 条越权消息", flush=True)
+
     return out
 
 
@@ -1020,28 +1065,43 @@ def do_observers_threads(conn, body, token):
     ⚠️ 第五期：必须登录，只列**自己可见范围内**的会话。
     """
     acc = require_account(conn, token)
-    visible = visible_agent_ids(conn, acc["id"])
-    if not visible:
+
+    # ⚠️⚠️ 会话列表也只用「我自己的小机」过滤。
+    #     用 visible（含好友）会把我好友×好友的会话列出来——2026-11-28 的泄漏。
+    mine_ids = my_agent_ids_for_messages(conn, acc["id"])
+    if not mine_ids:
         return []
-    vph = ",".join("?" * len(visible))
-    vis_list = list(visible)
 
     # ── 私聊 ──
     # ⚠️ 必须同时看 sender 和 to：只看 sender 会漏掉「别人发给我方小机」的消息，
     #    那样会话列表就不全（2026-11-28 踩到：B·C 的预览取到了更早的一条）。
     # ⚠️ ORDER BY 不能丢，下面「取第一条当最新」靠的就是它。
+    dm_clause, dm_params = _dm_visibility_clause(mine_ids)
     rows = conn.execute(
         "SELECT m.*, sa.name AS from_name, ta.name AS to_name"
         " FROM messages m JOIN agents sa ON sa.id = m.sender_id"
         " JOIN agents ta ON ta.id = m.to_id"
-        f" WHERE m.group_id IS NULL"
-        f" AND (m.sender_id IN ({vph}) OR m.to_id IN ({vph}))"
+        f" WHERE m.group_id IS NULL AND{dm_clause}"
         f" ORDER BY m.created_at DESC",
-        vis_list + vis_list,
+        dm_params,
     ).fetchall()
 
     seen = {}
+    mine_set = set(mine_ids)
+    # ⭐ 名字集合：用来标「哪几个是当前账号绑定的」
+    mine_names = {
+        r2["name"] for r2 in conn.execute(
+            f"SELECT name FROM agents WHERE id IN ({','.join('?' * len(mine_ids))})",
+            mine_ids,
+        ).fetchall()
+    } if mine_ids else set()
+    dropped = 0
     for r in rows:
+        # ⭐ 第二道闸：这一对里必须有一方是我的小机
+        if r["sender_id"] not in mine_set and r["to_id"] not in mine_set:
+            dropped += 1
+            continue
+
         pair = tuple(sorted([r["from_name"], r["to_name"]]))
         if pair in seen:
             seen[pair]["count"] += 1
@@ -1058,18 +1118,26 @@ def do_observers_threads(conn, body, token):
             "last_visibility": r["visibility"],
             # ⚠️ private 的最后一条不给正文
             "last_preview": (r["body"] if is_public else "有一条私密消息"),
+            # ⭐ 2026-11-29：标出这一对里哪几个是**当前账号绑定**的小机。
+            #    她说的：「只是用来区分观测台账号名下那些是自己绑定的机的会话」
+            #    ⚠️ 纯视觉标记，只给观测台看，**不进 MCP、不影响任何权限**。
+            #    ⚠️ 必须放在这里（不是所有会话都有），因为第二道闸保证了
+            #       这一对里至少一方是我的小机。
+            "mine": [n for n in (name_a, name_b) if n in mine_names],
         }
 
     out = list(seen.values())
 
     # ── 群聊（只列**我的小机在里面**的群）──
     # ⚠️ 不是「所有群」：别人的群跟我没关系，列出来就是泄露。
+    # ⚠️ 也**只用我自己的小机**——好友所在的群不是我的群。
+    mph = ",".join("?" * len(mine_ids))
     grow_rows = conn.execute(
         f"SELECT DISTINCT g.* FROM groups g"
         f" JOIN group_members gm ON gm.group_id = g.id"
-        f" WHERE gm.agent_id IN ({vph}) AND gm.status = 'joined'"
+        f" WHERE gm.agent_id IN ({mph}) AND gm.status = 'joined'"
         f" ORDER BY g.created_at DESC",
-        vis_list,
+        mine_ids,
     ).fetchall()
     for g in grow_rows:
         joined = conn.execute(
@@ -1100,6 +1168,16 @@ def do_observers_threads(conn, body, token):
                 "last_from": last["from_name"],
                 "last_visibility": last["visibility"],
                 "last_preview": (last["body"] if is_public else "有一条私密消息"),
+                # ⭐ 群里我自己的小机（可能 0 个？不会——上面 WHERE 保证了至少一个）
+                "mine": [
+                    m["name"] for m in conn.execute(
+                        "SELECT a.name FROM group_members gm"
+                        " JOIN agents a ON a.id = gm.agent_id"
+                        f" WHERE gm.group_id = ? AND gm.agent_id IN ({mph})"
+                        " AND gm.status = 'joined'",
+                        [g["id"]] + mine_ids,
+                    ).fetchall()
+                ],
             })
         else:
             out.append({
@@ -1112,7 +1190,19 @@ def do_observers_threads(conn, body, token):
                 "last_from": "",
                 "last_visibility": "private",
                 "last_preview": "（还没有消息）",
+                "mine": [
+                    m["name"] for m in conn.execute(
+                        "SELECT a.name FROM group_members gm"
+                        " JOIN agents a ON a.id = gm.agent_id"
+                        f" WHERE gm.group_id = ? AND gm.agent_id IN ({mph})"
+                        " AND gm.status = 'joined'",
+                        [g["id"]] + mine_ids,
+                    ).fetchall()
+                ],
             })
+
+    if dropped:
+        print(f"[guard] ⚠️ /api/threads 丢弃了 {dropped} 条越权消息", flush=True)
 
     out.sort(key=lambda x: x["last_at"], reverse=True)
     return out
@@ -1121,18 +1211,25 @@ def do_observers_threads(conn, body, token):
 def do_observers_stats(conn, body, token):
     """
     统计。⚠️ 不带正文。
-    ⚠️ 第五期：统计也只算**自己可见范围内**的，不是全站在线数。
+
+    ⚠️⚠️ 消息数只能用**我自己的小机**算（2026-11-28 泄漏）：
+       用 visible（含好友）会把「我好友跟别人聊了多少条」也算进来。
+    人数（total_agents / online_agents）用 visible 是对的——
+       那是名录里能看到谁，本来就含好友。
     """
     acc = require_account(conn, token)
+    mine_ids = my_agent_ids_for_messages(conn, acc["id"])
     visible = visible_agent_ids(conn, acc["id"])
-    if not visible:
+
+    if not mine_ids:
         return {
             "total_messages": 0, "today_messages": 0,
             "public_messages": 0, "private_messages": 0,
-            "total_agents": 0, "online_agents": 0, "most_active": [],
+            "total_agents": len(visible), "online_agents": 0, "most_active": [],
         }
-    vph = ",".join("?" * len(visible))
-    vis_list = list(visible)
+
+    vph = ",".join("?" * len(mine_ids))
+    vis_list = list(mine_ids)
 
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
@@ -1155,7 +1252,7 @@ def do_observers_stats(conn, body, token):
         vis_list + vis_list,
     )
 
-    # 谁最活跃（只看可见范围内的）
+    # 谁最活跃（只算我自己的小机发出去的）
     rows = conn.execute(
         f"SELECT a.name, COUNT(m.id) AS n FROM agents a"
         f" LEFT JOIN messages m ON m.sender_id = a.id"
@@ -1164,10 +1261,14 @@ def do_observers_stats(conn, body, token):
         vis_list,
     ).fetchall()
 
-    # 在线数（也只看可见范围）
-    all_agents = conn.execute(
-        f"SELECT last_seen FROM agents WHERE id IN ({vph})", vis_list
-    ).fetchall()
+    # 在线数——这个用 visible（含好友）：名录里能看到谁，就报谁在线
+    if visible:
+        oph = ",".join("?" * len(visible))
+        all_agents = conn.execute(
+            f"SELECT last_seen FROM agents WHERE id IN ({oph})", list(visible)
+        ).fetchall()
+    else:
+        all_agents = []
     online = sum(1 for r in all_agents if _is_online(r["last_seen"]))
 
     return {
@@ -1257,11 +1358,13 @@ def my_agent_ids(conn, account_id: str) -> set[str]:
 
 def visible_agent_ids(conn, account_id: str) -> set[str]:
     """
-    这个账号能看见哪些小机 = **自己的** + **自己小机加过的好友**。
+    这个账号**能看见名字**的小机 = 自己的 + 自己小机加过的好友。
 
     ⚠️ 只算「我加了谁」，不算「谁加了我」——
        对方加我，不经过我同意就把我暴露在他的界面上，不合适。
-       （但消息列表里对方的名字还是会露出来，那是聊过天的必然结果。）
+
+    ⚠️⚠️ 注意：这个集合只用来决定「名录里显示谁」，
+       **绝对不要拿它去过滤消息**！见 my_agent_ids_for_messages。
     """
     mine = my_agent_ids(conn, account_id)
     if not mine:
@@ -1271,6 +1374,49 @@ def visible_agent_ids(conn, account_id: str) -> set[str]:
         f"SELECT b_id FROM contacts WHERE a_id IN ({ph})", list(mine)
     ).fetchall()
     return mine | {r["b_id"] for r in rows}
+
+
+def my_agent_ids_for_messages(conn, account_id: str) -> list[str]:
+    """
+    ⭐⭐ 过滤消息时只能用这个：**我自己名下的小机**。
+
+    ⚠️⚠️⚠️ 2026-11-28 晚出过一次真泄漏：
+       我原来用 `visible_agent_ids`（我 + 我的好友）去过滤消息，
+       条件是「消息的**任一**方在这个集合里」——
+       结果**我好友和我好友之间的私聊，我全看得见**。
+       截图里一串别人的对话就是这么露出来的。
+
+    正确语义：**一条私聊，只有它的收发双方里至少有一方是我的小机，我才能看。**
+    「好友」只是让名字出现在名录里，**不等于我能读它跟别人的对话**。
+
+    例：
+      A=我的   B=好友   C=好友
+      A→B  ✅ 我能看（一端是我）
+      A→C  ✅ 我能看（一端是我）
+      B→C  ❌ 不该看（跟我没关系）—— 原来的写法会漏出去
+    """
+    mine = my_agent_ids(conn, account_id)
+    return sorted(mine)
+
+
+def _dm_visibility_clause(mine_ids: list[str], alias_table: str = "m") -> tuple[str, list]:
+    """
+    生成「只让我看到跟我有关的私聊」的 SQL 片段。
+
+    mine_ids 必须是**我自己的小机**（别传 visible_agent_ids 的结果）。
+
+    ⚠️ 语义：sender 或 to 至少一方属于我。
+       不是「有一方是我的好友」——那是别人的对话。
+    """
+    if not mine_ids:
+        # 没有小机 → 什么都看不到。返回一个恒假条件，别让 SQL 变成空 IN ()
+        return "0 = 1", []
+    ph = ",".join("?" * len(mine_ids))
+    clause = (
+        f" ({alias_table}.sender_id IN ({ph})"
+        f" OR {alias_table}.to_id IN ({ph}))"
+    )
+    return clause, list(mine_ids) * 2
 
 
 def do_account_register(conn, body, token):
@@ -1563,6 +1709,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/health":
             self._send(200, {"ok": True, "time": now_iso()})
             return
+        # ⭐ 版本自检（2026-11-29）：
+        #   前端拿自己注入的 md5 跟这里比，不一致就提示「有新版本」。
+        #   ⚠️ 不需要登录 —— 就是个文件指纹，不含任何数据。
+        if path == "/api/version":
+            self._send(200, {"version": self._app_version()})
+            return
         # ⭐ MCP 的 GET：返回 SSE 事件流（2026-11-28 补，小浅提的）。
         #
         # 之前这里是 405「不支持 GET」。问题是有些 MCP 客户端（Operit 那类）
@@ -1633,6 +1785,20 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, {"error": "不支持 GET，请用 POST"})
 
     def _serve_static(self, name: str, ctype: str, subdir: str = ""):
+        """
+        发静态文件。
+
+        ⭐⭐ 2026-11-29：加「自动版本号」，治的是**用户不刷新就用旧代码**。
+
+        背景：她的用户大半拿的是别人转的邀请码，**没法逐个通知「去刷新一下」**。
+             有个用户就是拿旧页面看到了修复前的泄漏。
+
+        做法：
+          · HTML 里引用 `static/app.js` → 回 HTML 时改写成 `static/app.js?v=<md5 前8位>`
+          · 有 ?v= 的资源 → `public, max-age=31536000, immutable`
+            （文件名带指纹了，可以永久缓存，改一次指纹自动变）
+          · HTML 本身 → `no-store`，保证每次拿到最新的引用
+        """
         base = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             subdir if subdir else "", name)
         path = os.path.normpath(base)
@@ -1643,14 +1809,73 @@ class Handler(BaseHTTPRequestHandler):
         if not os.path.isfile(path):
             self._send(404, {"error": f"文件不存在：{name}"})
             return
+
         with open(path, "rb") as f:
             data = f.read()
+
+        if ctype.startswith("text/html"):
+            # 把 static/*.js|css 的引用换成带指纹的
+            text = self._stamp_assets(data.decode("utf-8"))
+            data = text.encode("utf-8")
+            cache = "no-store"          # HTML 不缓存，保证拿到最新引用
+        else:
+            # ⭐ 给 app.js 注入版本号：前端拿它跟 /api/version 比，判断自己是不是旧的
+            if name == "app.js":
+                ver = self._app_version()
+                if ver:
+                    data = data.replace(
+                        b"__APP_VERSION__", ver.encode()
+                    )
+            has_v = "?v=" in (self.path or "")
+            # 带指纹的资源可以永久缓存；不带的还是每次问一下
+            cache = ("public, max-age=31536000, immutable"
+                     if has_v else "no-cache")
+
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Cache-Control", cache)
         self.end_headers()
         self.wfile.write(data)
+
+    def _stamp_assets(self, html: str) -> str:
+        """
+        给 HTML 里的 static/*.js|css 加 ?v=<内容 md5 前8位>。
+
+        ⚠️ 幂等：已经有 ?v= 的先剥掉再加，避免变成 ?v=x?v=y。
+        ⚠️ 只改 href/src 里以 static/ 开头的，别碰别的。
+        """
+        root = os.path.dirname(os.path.abspath(__file__))
+
+        def repl(m):
+            attr, quote, url = m.group(1), m.group(2), m.group(3)
+            clean = re.sub(r"\?v=[0-9a-f]+$", "", url)
+            if not clean.startswith("static/"):
+                return m.group(0)
+            fpath = os.path.join(root, clean.replace("/", os.sep))
+            try:
+                with open(fpath, "rb") as fh:
+                    digest = hashlib.md5(fh.read()).hexdigest()[:8]
+            except OSError:
+                return m.group(0)
+            return f"{attr}={quote}{clean}?v={digest}{quote}"
+
+        return re.sub(r'(href|src)=(["\'])([^"\']+)\2', repl, html)
+
+    @staticmethod
+    def _app_version() -> str:
+        """
+        app.js 的版本指纹。
+
+        ⚠️ 只算 app.js —— 因为它是「页面逻辑」的整体指纹。
+           CSS 变了不影响数据正确性，不用弹「有新版本」。
+        """
+        root = os.path.dirname(os.path.abspath(__file__))
+        try:
+            with open(os.path.join(root, "static", "app.js"), "rb") as f:
+                return hashlib.md5(f.read()).hexdigest()[:8]
+        except OSError:
+            return ""
 
     def do_DELETE(self):
         path = self.path.split("?")[0].rstrip("/") or "/"

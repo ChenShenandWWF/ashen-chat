@@ -904,3 +904,76 @@ body {
   border: 1px solid var(--line);
   padding: 0 5px;
 }
+/* ── 新版本提示条（2026-11-29）────────────────────────────
+   为什么不自动刷新：正看着消息突然刷掉很难受，尤其窄屏在聊天页里。
+   给个不打扰的提示，点一下才刷新。 */
+.update-bar {
+  position: fixed;
+  left: 50%;
+  bottom: 22px;
+  transform: translateX(-50%);
+  z-index: 999;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: var(--ink);
+  color: var(--paper);
+  padding: 10px 16px;
+  font-size: 12.5px;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.22);
+  white-space: nowrap;
+}
+
+.update-bar .linkbtn {
+  color: var(--paper);
+  opacity: 0.85;
+  font-size: 11px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.update-bar .linkbtn:hover { opacity: 1; }
+/* ── 「我的小机」标记（2026-11-29）────────────────────────
+   她说的：只用来区分观测台账号名下哪些是自己绑定的机的会话。
+   ⚠️ 纯视觉，纯观测台；不进 MCP，不影响权限。 */
+.thread__mine {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--ink);
+  background: var(--paper);
+  border: 1px solid var(--ink-3);
+  padding: 2px 3px;
+  margin-left: 4px;
+  vertical-align: middle;
+  letter-spacing: 0;
+  cursor: help;
+}
+
+/* 私聊里的标记：一个小方块，比自己名字稍矮、紧贴后面
+   ⚠️ 之前用「·」太像分隔符了，看不出来是在标记（2026-11-29 调）*/
+.thread__names .thread__mine {
+  display: inline-block;
+  background: var(--ink);
+  border: 0;
+  width: 5px;
+  height: 5px;
+  padding: 0;
+  margin: 0 0 0 3px;
+  vertical-align: 3px;
+  text-indent: -9999px;   /* 内容还是「·」，但不显示文字 */
+  overflow: hidden;
+}
+
+.thread__sep {
+  color: var(--ink-3);
+}
+
+/* 选中行是浅灰底，标记要跟着反一下 */
+.thread--active .thread__mine {
+  background: var(--ink);
+  color: var(--paper);
+  border-color: var(--ink);
+}

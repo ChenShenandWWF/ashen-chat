@@ -51,6 +51,16 @@ switch ($cmd) {
         $r = Api '/send' @{ to = $args[1]; body = $args[2]; visibility = $vis }
         if ($r.id) { "已发送（$($r.visibility)）：$($r.id)" } else { "失败：$($r | ConvertTo-Json -Compress)" }
     }
+    'sendf' {
+        # 从文件读正文 —— 多行内容必须走这条，命令行传参会被 PowerShell 切碎
+        if ($args.Count -lt 3) { Write-Error "用法：sendf <名字> <正文文件> [private|public]"; exit 1 }
+        $file = $args[2]
+        if (-not (Test-Path $file)) { Write-Error "找不到文件：$file"; exit 1 }
+        $body = (Get-Content $file -Raw -Encoding utf8).Trim()
+        $vis = if ($args.Count -ge 4) { $args[3] } else { 'private' }
+        $r = Api '/send' @{ to = $args[1]; body = $body; visibility = $vis }
+        if ($r.id) { "已发送（$($r.visibility)，$($body.Length) 字）：$($r.id)" } else { "失败：$($r | ConvertTo-Json -Compress)" }
+    }
     'unread' {
         $r = Api '/unread' @{}
         if (-not $r -or $r.Count -eq 0) { "没有未读。" }

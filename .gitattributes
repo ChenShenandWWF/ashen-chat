@@ -1,4 +1,4 @@
-# shell 脚本必须是 LF，否则 Linux 上会报 "syntax error near unexpected token $'do\r''"
+# shell 脚本必须是 LF，否则 Linux 上会报 "syntax error near unexpected token ``$'do\r''"
 *.sh    text eol=lf
 *.py    text eol=lf
 *.md    text eol=lf

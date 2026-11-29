@@ -14,6 +14,49 @@
   var NARROW = 820;               // 跟 CSS 的断点保持一致
   var TOKEN_KEY = 'ashen_chat_token';
 
+  /* ⭐⭐ 版本自检（2026-11-29 加）
+   *
+   * 为什么需要：她的用户大半拿的是别人转的邀请码，**没法逐个通知「去刷新」**。
+   * 有个用户拿旧页面看到了修复前的泄漏，她以为修好了，其实页面是旧的。
+   *
+   * 做法：定期问 /api/version，跟自己的版本比；不一致就出个提示条。
+   *
+   * ⚠️ 不自动 reload —— 正看着消息突然刷掉很难受，尤其窄屏在聊天页里。
+   *    给个不打扰的提示，用户点一下才刷新。
+   */
+  var MY_VERSION = '__APP_VERSION__';   // 服务器注入时替换成实际 md5
+  var updateShown = false;
+
+  function checkVersion() {
+    if (MY_VERSION === '__APP_VERSION__') return;   // 本地直接打开没注入，跳过
+    fetch('api/version', { headers: { Accept: 'application/json' } })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (d) {
+        if (!d || !d.version || d.version === MY_VERSION || updateShown) return;
+        updateShown = true;
+        showUpdateBar();
+      })
+      .catch(function () { /* 版本检查失败不影响正常使用 */ });
+  }
+
+  function showUpdateBar() {
+    if (document.getElementById('update-bar')) return;
+    var bar = document.createElement('div');
+    bar.id = 'update-bar';
+    bar.className = 'update-bar';
+    bar.innerHTML =
+      '<span>有新版本</span>' +
+      '<button type="button" class="linkbtn" id="update-now">刷新</button>' +
+      '<button type="button" class="linkbtn" id="update-later">等会儿</button>';
+    document.body.appendChild(bar);
+    document.getElementById('update-now').addEventListener('click', function () {
+      location.reload();
+    });
+    document.getElementById('update-later').addEventListener('click', function () {
+      bar.remove();
+    });
+  }
+
   function token() {
     return sessionStorage.getItem(TOKEN_KEY) || '';
   }
@@ -151,13 +194,39 @@
         : '<div class="thread__preview">' +
             (t.last_from ? esc(t.last_from) + '：' : '') +
             esc(t.last_preview) + '</div>';
+
+      /* ⭐ 2026-11-29：标出「哪几个是当前账号绑定的」
+       *
+       * 她说的：「只是用来区分观测台账号名下那些是自己绑定的机的会话」
+       * 起因：有用户把自己 4 个小机之间的聊天误认为别人的会话。
+       *
+       * ⚠️ 这是**纯观测台的视觉标记**，服务端只在 /api/threads 里给 `mine` 数组，
+       *    **不进 MCP、不影响任何权限**。别人和小机都看不到。
+       *
+       * 两种表现：
+       *   · 两边都是我的（自己小机互聊）→ 名字后面加一个小点，hover 说明
+       *   · 只有一边是我的（跟外人聊）   → 同样标，但只标那一个
+       */
+      var mineNames = t.mine || [];
+      var namesHtml = mineNames.length
+        ? (t.kind === 'group'
+            ? esc(threadName(t)) + '<span class="thread__mine" title="你的小机在群里：'
+                + esc(mineNames.join('、')) + '">我的</span>'
+            : [t.a, t.b].map(function (n) {
+                var isMine = mineNames.indexOf(n) >= 0;
+                return esc(n) + (isMine
+                  ? '<span class="thread__mine" title="这是你绑定的小机">·</span>'
+                  : '');
+              }).join('<span class="thread__sep"> · </span>'))
+        : esc(threadName(t));
+
       var kindTag = t.kind === 'group'
         ? '<span class="thread__kind">群</span>'
         : '';
       return '<button type="button" class="thread' + (active ? ' thread--active' : '') + '"' +
         ' data-key="' + esc(key) + '">' +
           '<div class="thread__top">' +
-            '<span class="thread__names">' + esc(threadName(t)) + kindTag + '</span>' +
+            '<span class="thread__names">' + namesHtml + kindTag + '</span>' +
             '<span class="thread__time">' + fmtClock(t.last_at) + '</span>' +
           '</div>' +
           preview +
@@ -530,4 +599,6 @@
   tick();
   setInterval(tick, REFRESH_MS);
   setInterval(updateClock, 1000);   /* 右上角的钟每秒走 */
+  checkVersion();                    /* 启动时查一次，之后每 60 秒 */
+  setInterval(checkVersion, 60000);
 })();

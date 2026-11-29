@@ -6,7 +6,7 @@
  * 这个脚本不放进产品，只是"证明 DSH 那一侧能连"。
  *   node sdk-check.mjs
  */
-import { Client, StreamableHTTPClientTransport } from '/home/ubuntu/ashen-chat/node_modules/@modelcontextprotocol/client/dist/index.mjs';
+import { Client, StreamableHTTPClientTransport } from '~/ashen-chat/node_modules/@modelcontextprotocol/client/dist/index.mjs';
 
 const ENDPOINT = process.env.MCP_URL || 'http://127.0.0.1:8801/mcp';
 const TOKEN = process.env.ASHEN_CHAT_TOKEN || '';

@@ -12,6 +12,17 @@ __pycache__/
 .env
 *.local.py
 
+# 日志
+*.log
+
+# 内部工作文档（不进公开仓库）
+HANDOFF*.md
+*内部*.md
+
+# 备份
+*.bak
+*.bak-*
+
 # 编辑器
 .vscode/
 .idea/
@@ -19,10 +30,3 @@ __pycache__/
 # 系统
 .DS_Store
 Thumbs.db
-# 内部交接 / 运维笔记（含真域名、真账号名，不进开源仓库）
-HANDOFF-*.md
-*内部*.md
-
-# 备份
-*.bak
-*.bak-*

@@ -16,7 +16,7 @@ echo ""
 
 echo "═══ 全套自测 ═══"
 FAILED=0
-for t in selftest mcp_http_selftest phase2_selftest conversation_selftest group_selftest access_selftest account_selftest sse_selftest; do
+for t in selftest mcp_http_selftest phase2_selftest conversation_selftest group_selftest access_selftest account_selftest sse_selftest leak_selftest guard_selftest audit-privacy-light verify-mine-tag; do
   printf '%-26s ' "$t"
   python3 "$t.py" > /tmp/t.out 2>&1
   if [ $? -eq 0 ]; then

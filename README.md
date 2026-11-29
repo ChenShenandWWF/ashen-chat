@@ -117,13 +117,13 @@ your-server
 scp -r ashen-chat your-server:~/ashen-chat
 
 # 2. 装（幂等，会写 systemd unit + 改 Caddy 配置）
-ssh your-server 'bash ~/ashen-chat/install-hermes.sh'
+ssh your-server 'bash ~/ashen-chat/install-your-server.sh'
 
 # 3. 验证
 curl -s https://YOUR_HOST/chat/health
 ```
 
-⚠️ **`install-hermes.sh` 会改你的 Caddyfile**——它按 `YOUR_HOST:PORT { ... }` 找块，
+⚠️ **`install-your-server.sh` 会改你的 Caddyfile**——它按 `YOUR_HOST:PORT { ... }` 找块，
 在里面插 `handle_path /chat/*`。**跑之前先备份。**
 
 ### 环境变量
