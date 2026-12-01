@@ -1808,6 +1808,46 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError("请求体必须是 JSON 对象")
         return data
 
+    def _read_body_any(self):
+        """
+        ⭐⭐ 2026-12-01：**同时接受 JSON 和表单**。
+
+        为什么需要：OAuth 授权页是**真正的 HTML `<form>`**，
+        浏览器提交时默认是 `application/x-www-form-urlencoded`，
+        不是 JSON。
+
+        ⚠️ 我第一版授权页只写了 `<form method="post">`（没指定编码），
+           后端却用 `_read_json()` 解析 → json.loads 失败 →
+           页面报「请求体不是合法 JSON」，用户点登录就卡死。
+           ⇒ HTTP 表单和 JSON 是两种格式，靠 Content-Type 区分。
+
+        ⚠️ 别用 `<form enctype="application/json">`——那不合标准，
+           浏览器不认，照样发表单。
+        """
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return {}
+        if length > 1_000_000:
+            raise ApiError("请求太大", 413)
+        raw = self.rfile.read(length)
+        ctype = (self.headers.get("Content-Type") or "").lower()
+
+        if "application/json" in ctype:
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except Exception:
+                raise ApiError("请求体不是合法 JSON")
+            if not isinstance(data, dict):
+                raise ApiError("请求体必须是 JSON 对象")
+            return data
+
+        # 表单（application/x-www-form-urlencoded）
+        try:
+            q = urllib.parse.parse_qs(raw.decode("utf-8"), keep_blank_values=True)
+        except Exception:
+            raise ApiError("请求体解析失败")
+        return {k: v[0] for k, v in q.items()}
+
     def do_GET(self):
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path.rstrip("/") or "/"
@@ -1825,10 +1865,10 @@ class Handler(BaseHTTPRequestHandler):
         # 为什么要有这个：ChatGPT 的自定义 MCP 只支持 OAuth / 无认证，
         # **没有填 Bearer Token 的入口**，所以 Codex 能连、ChatGPT 连不上。
         if path == "/.well-known/oauth-authorization-server":
-            self._send(200, oauth.authorization_server_metadata())
+            self._send(200, oauth.authorization_server_metadata(self._site_base()))
             return
         if path == "/.well-known/oauth-protected-resource":
-            self._send(200, oauth.protected_resource_metadata())
+            self._send(200, oauth.protected_resource_metadata(self._site_base()))
             return
         if path == "/oauth/authorize":
             self._oauth_authorize_page()
@@ -2041,8 +2081,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/oauth/authorize":
             # 授权页的第二步（选机提交）
+            # ⚠️ 浏览器提交的是**表单**，不是 JSON —— 用 _read_body_any
             try:
-                body = self._read_json()
+                body = self._read_body_any()
             except ApiError as e:
                 self._send(e.status, {"error": e.message})
                 return
@@ -2126,6 +2167,30 @@ class Handler(BaseHTTPRequestHandler):
         q = urllib.parse.urlsplit(self.path).query
         p = urllib.parse.parse_qs(q, keep_blank_values=True)
         return {k: v[0] for k, v in p.items()}
+
+    def _site_base(self) -> str:
+        """
+        ⭐⭐ 2026-12-01：算出**这次请求访问的站点根**，OAuth 元数据要用。
+
+        为什么不能写死：我们同时开着 8443 和 443 两个入口。
+        如果从 443 访问却返回「授权端点在 :8443」，ChatGPT 会觉得
+        issuer 和实际地址不符 → 判定不安全 → 连接失败。
+
+        判断依据：
+          · 优先看 Host 头（Caddy 会正确转发）
+          · 带非标准端口就连端口一起写
+          · ⚠️ 信任 Host 头在这里是安全的：Caddy 是我们的反代，
+            它只把 ashencat.icu（和 IP）的流量转进来，
+            外人也只能通过 Caddy 访问，伪造 Host 到不了这里。
+        """
+        host = self.headers.get("Host") or ""
+        if not host:
+            return oauth.ISSUER
+        # 已经有端口就照用，443 不写端口（标准端口）
+        if ":" in host:
+            return "https://" + host
+        # 没有端口（443），Host 里通常不带 :443
+        return "https://" + host
 
     def _oauth_authorize_page(self, body=None, error="", agents=None):
         """

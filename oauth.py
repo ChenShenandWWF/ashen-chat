@@ -56,7 +56,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode, parse_qs, quote
 
 # ── 基础配置 ──
-ISSUER = "https://YOUR_HOST:8443"     # OAuth issuer（跟 Caddy 的域名一致）
+ISSUER = "https://YOUR_HOST:8443"     # 默认值（从 8443 访问时用）
 MCP_URL = ISSUER + "/mcp"
 SCOPE = "mcp"
 
@@ -131,20 +131,27 @@ def hash_token(token: str) -> str:
 # 元数据（ChatGPT 先拉这两个才知道怎么走）
 # ═══════════════════════════════════════════════════════════
 
-def authorization_server_metadata() -> dict:
+def authorization_server_metadata(base: str = "") -> dict:
     """
     /.well-known/oauth-authorization-server
 
     ⚠️ 字段名一个都不能错，ChatGPT 是照 RFC 8414 严格解析的。
     ⚠️ `token_endpoint_auth_methods_supported` 必须含 "none"——
        不然 ChatGPT 会以为要 client_secret，而我们没给。
+
+    ⭐⭐ 2026-12-01：`base` 由调用方传**当前请求的站点根**。
+       为什么不能写死 ISSUER：我们同时开着 8443 和 443 两个入口，
+       如果从 443 访问却返回授权端点指向 :8443，ChatGPT 可能会拒绝
+       （issuer 与实际访问地址不一致 = 不安全）。
+       ⇒ 谁问就照谁回。
     """
+    b = (base or ISSUER).rstrip("/")
     return {
-        "issuer": ISSUER,
-        "authorization_endpoint": ISSUER + "/oauth/authorize",
-        "token_endpoint": ISSUER + "/oauth/token",
-        "registration_endpoint": ISSUER + "/oauth/register",
-        "protected_resources": [MCP_URL],
+        "issuer": b,
+        "authorization_endpoint": b + "/oauth/authorize",
+        "token_endpoint": b + "/oauth/token",
+        "registration_endpoint": b + "/oauth/register",
+        "protected_resources": [b + "/mcp"],
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code"],
         "scopes_supported": [SCOPE],
@@ -153,15 +160,17 @@ def authorization_server_metadata() -> dict:
     }
 
 
-def protected_resource_metadata() -> dict:
+def protected_resource_metadata(base: str = "") -> dict:
     """
     /.well-known/oauth-protected-resource
 
     MCP 规范要求：资源服务器（我们）要告诉客户端「谁是我的授权服务器」。
+    ⚠️ 同样按请求的站点根生成（见上面那段注释）。
     """
+    b = (base or ISSUER).rstrip("/")
     return {
-        "resource": MCP_URL,
-        "authorization_servers": [ISSUER],
+        "resource": b + "/mcp",
+        "authorization_servers": [b],
         "bearer_methods_supported": ["header"],
         "scopes_supported": [SCOPE],
     }
