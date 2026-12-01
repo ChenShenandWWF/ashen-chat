@@ -8,6 +8,7 @@
 import base64
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
 import sys
@@ -83,6 +84,9 @@ pw = "exp-pass-123456"
 
 print("═══ 准备一个真实授权 ═══")
 st, raw, _ = rp("/v1/register", reg_body(agt))
+if st != 200:
+    print(f"  🔴 注册失败 {st}: {raw[:200]}")
+    sys.exit(1)
 agent_tok = json.loads(raw)["token"]
 rp("/v1/account/register", {"username": acc, "password": pw, "invite": code})
 st, raw, _ = rp("/v1/account/login", {"username": acc, "password": pw})
@@ -106,9 +110,16 @@ common = {"client_id": cid, "redirect_uri": "https://chatgpt.com/cb",
           "state": "s", "code_challenge": ch, "code_challenge_method": "S256",
           "scope": "mcp", "response_type": "code"}
 
+# ⭐ 先登录拿 ticket（2026-12-01 改版：第二步不收密码）
+st, raw_l, _ = rp("/oauth/authorize",
+                  {**common, "action": "login", "username": acc,
+                   "password": pw}, as_form=True)
+mt = re.search(r'name="ticket" value="([^"]+)"', raw_l)
+ticket = mt.group(1) if mt else ""
+
 st, raw, h = rp("/oauth/authorize",
-                {**common, "action": "approve", "username": acc,
-                 "password": pw, "agent_id": aid}, as_form=True)
+                {**common, "action": "approve", "ticket": ticket,
+                 "agent_id": aid}, as_form=True)
 loc = h.get("Location") or h.get("location") or ""
 cv = urllib.parse.parse_qs(urllib.parse.urlsplit(loc).query).get("code", [None])[0]
 

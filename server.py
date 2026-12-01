@@ -1887,7 +1887,25 @@ class Handler(BaseHTTPRequestHandler):
         # ⚠️ 这里全程不发任何业务数据：只发一个 endpoint 事件（老协议要的）
         #    和周期性心跳注释。真正的请求响应仍然走 POST + JSON。
         if path == MCP_PATH:
-            self._serve_mcp_sse()
+            # ⭐⭐ 2026-12-01 改：GET /mcp **回 405，不再开长连接**。
+            #
+            # 原来的做法是回 200 + 一条只发心跳注释的 SSE 流挂着。
+            # 实测发现两个问题：
+            #   ① 浏览器 / 某些客户端 GET 之后**一直等不到 data:**，
+            #      最后报 ERR_CONNECTION_CLOSED（她截图就是这个）
+            #   ② ChatGPT 探活 1 毫秒就 context canceled，说明它也不接受空流
+            #
+            # MCP 规范明确允许：服务器不提供服务端主动推送时，
+            # GET 可以回 405（spec-permitted），合规客户端会正确处理
+            # 并继续走 POST。
+            #
+            # ⚠️ 之前的顾虑是「Operit 那类客户端探活拿到 405 就放弃」——
+            #    但实测我们的 POST 端点本身没问题，而空流反而**真的会卡住**
+            #    浏览器和 ChatGPT。取舍：回 405 更安全。
+            self.send_response(405)
+            self.send_header("Allow", "POST, DELETE")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
             return
         # 观测台页面（人类只读）
         # ⚠️ 第五期起要登录。但服务端不知道浏览器有没有 token（token 在 sessionStorage），
@@ -2237,13 +2255,24 @@ class Handler(BaseHTTPRequestHandler):
 
                 # ── 第二步：选了小机，发授权码 ──
                 if action == "approve":
-                    username = (body or {}).get("username", "")
-                    password = (body or {}).get("password", "")
+                    # ⭐⭐ 2026-12-01 改：**不再靠密码**，靠登录时发的一次性票据。
+                    #    原来这一步要重新验密码，所以只能把密码回填到 HTML 里，
+                    #    那等于让密码又回浏览器走一趟（GPT 审查指出的问题）。
+                    ticket = (body or {}).get("ticket", "")
                     agent_id = (body or {}).get("agent_id", "")
 
-                    acc = account_login(conn, username, password)
+                    acc_id = oauth.use_ticket(conn, ticket, client_id)
+                    if not acc_id:
+                        self._send_html(
+                            400,
+                            "<h1>登录已过期</h1>"
+                            "<p>请重新打开授权链接。</p>")
+                        return
+                    acc = conn.execute(
+                        "SELECT * FROM accounts WHERE id = ?", (acc_id,)
+                    ).fetchone()
                     if acc is None:
-                        self._send_html(400, "<h1>账号或密码错误，请重新登录</h1>")
+                        self._send_html(400, "<h1>账号不存在</h1>")
                         return
 
                     # ⚠️ 必须确认这只小机真的是这个账号的，不能随便传个 id
@@ -2291,10 +2320,12 @@ class Handler(BaseHTTPRequestHandler):
                         " WHERE aa.account_id = ? ORDER BY a.created_at",
                         (acc["id"],),
                     ).fetchall()
+                    # ⭐ 发一张一次性票据，第二步凭它认人（不再回传密码）
+                    ticket = oauth.new_ticket(conn, client_id, acc["id"])
                     page = oauth.render_authorize_page(
                         client_name, params,
                         agents=[dict(r) for r in rows],
-                        username=username, password=password)
+                        ticket=ticket)
                     self._send_html(200, page)
                     return
 
@@ -2328,23 +2359,22 @@ class Handler(BaseHTTPRequestHandler):
             conn = connect()
             try:
                 oauth.ensure_schema(conn)
-                row, err = oauth.consume_code(conn, code)
+                # ⭐⭐ 2026-12-01：校验参数**全部交给 consume_code**，
+                #    在同一个事务里做完「验完才算用掉」。
+                #
+                # ⚠️ 之前这里自己又校验一遍 client_id / redirect_uri / PKCE，
+                #    而 consume_code 那边已经把码标成 used 了——
+                #    等于「先作废，再校验」，一旦哪一项不过，码就白费了。
+                #    现在参数传进去，内部按顺序校验，全过了才作废。
+                row, err = oauth.consume_code(
+                    conn, code,
+                    client_id=client_id,
+                    redirect_uri=redirect_uri,
+                    verifier=verifier,
+                )
                 if row is None:
                     self._send(400, {"error": "invalid_grant",
                                      "error_description": err})
-                    return
-                if row["client_id"] != client_id:
-                    self._send(400, {"error": "invalid_grant",
-                                     "error_description": "client_id 不匹配"})
-                    return
-                if row["redirect_uri"] != redirect_uri:
-                    self._send(400, {"error": "invalid_grant",
-                                     "error_description": "redirect_uri 不匹配"})
-                    return
-                if not oauth.verify_pkce(row["code_challenge"],
-                                         row["code_challenge_method"], verifier):
-                    self._send(400, {"error": "invalid_grant",
-                                     "error_description": "PKCE 校验失败"})
                     return
 
                 token = oauth.issue_token(conn, client_id, row["account_id"],
@@ -2485,6 +2515,14 @@ class Handler(BaseHTTPRequestHandler):
                               "error": {"code": -32700, "message": f"解析失败：{e}"}})
             return
 
+        # ⭐⭐ 2026-12-01：把每个 MCP 请求记下来。
+        # 起因：ChatGPT 授权成功但「找不到 chat_me」，
+        # 而我查日志时**一条业务日志都没有**，根本不知道它有没有发 tools/list。
+        # ⇒ 记方法名 + 认证情况 + 结果，排障时一眼能看出卡在哪一步。
+        _ua = (self.headers.get("User-Agent") or "")[:40]
+        _has_auth = "有" if self.headers.get("Authorization") else "无"
+        _mv = self.headers.get("Mcp-Protocol-Version") or "-"
+
         responses = []
         for msg in messages:
             if not isinstance(msg, dict):
@@ -2500,7 +2538,74 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
 
-        payload = responses[0] if len(responses) == 1 else responses
+        # ⭐⭐ 2026-12-01 修（GPT 审查指出）：
+        #    **批量请求的响应必须是数组，哪怕只有一个元素。**
+        #
+        # 原来的写法 `responses[0] if len(responses)==1 else responses`
+        # 有个坑：客户端发的是**批量**（数组）但里面只有一条需要响应的请求时，
+        # 我们回了个**对象**，而 JSON-RPC 规范要求批量响应必须是数组。
+        # 客户端解析类型不符就可能整包丢弃。
+        #
+        # 判断依据应该是「**请求是不是批量**」，不是「响应有几条」。
+        # ⚠️ parse_rpc 对单条请求也返回 list，所以看原始 raw 是不是以 '[' 开头。
+        _was_batch = False
+        try:
+            _was_batch = raw.lstrip()[:1] == b"["
+        except Exception:
+            pass
+
+        if _was_batch:
+            payload = responses          # 批量 → 永远回数组
+        elif len(responses) == 1:
+            payload = responses[0]       # 单条 → 回对象
+        else:
+            payload = responses
+
+        # ⭐ 记一笔：哪个方法、有没有带认证、结果是成功还是错
+        try:
+            _methods = [str(m.get("method") or "?") for m in messages
+                        if isinstance(m, dict)]
+            _r0 = payload[0] if isinstance(payload, list) else payload
+            _iserr = isinstance(_r0, dict) and (
+                _r0.get("error") is not None
+                or (_r0.get("result") or {}).get("isError"))
+            # ⚠️ 带时间戳！之前没带，日志里根本没法跟「用户几点试的」对齐，
+            #    排障时全靠猜先后顺序。
+            _ts = datetime.now().strftime("%H:%M:%S")
+            print(f"[mcp {_ts}] {','.join(_methods) or '?'} "
+                  f"auth={_has_auth} ua={_ua} mv={_mv} "
+                  f"{'ERR' if _iserr else 'ok'}", flush=True)
+
+            # ⭐⭐ 2026-12-01：**把原始响应体也存下来**。
+            #
+            # 为什么：ChatGPT 日志显示「tools/list ok」但界面显示「没有工具」。
+            # 光知道 ok 没用——得知道**它到底收到了什么**。
+            #   · 是不是 14 个工具都在？
+            #   · inputSchema 结构对不对？
+            #   · 有没有被我们的输出层截断/改坏？
+            #
+            # ⚠️ 只记 tools/list 和 server/discover（体积可控），
+            #    **绝不记带消息正文的 tools/call 结果**——那会泄露隐私。
+            _dump = ""
+            for _m in _methods:
+                if _m in ("tools/list", "server/discover", "initialize"):
+                    _dump = _m
+                    break
+            if _dump:
+                try:
+                    _body = json.dumps(payload, ensure_ascii=False)
+                    _full = len(_body)
+                    # 存到单独文件，别把 chat.log 撑爆
+                    with open(os.path.join(os.path.dirname(
+                            os.path.abspath(__file__)), "mcp-dump.log"),
+                            "a", encoding="utf-8") as _f:
+                        _f.write(f"\n===== {_ts} {_dump} full={_full} =====\n")
+                        _f.write(_body[:20000])
+                        _f.write("\n")
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
         # ⭐⭐ 2026-12-01：认证失败要**在 HTTP 层体现**，并带上 WWW-Authenticate。
         #

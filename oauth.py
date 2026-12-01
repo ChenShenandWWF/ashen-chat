@@ -103,6 +103,23 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
     revoked         INTEGER NOT NULL DEFAULT 0
 );
 
+-- ⭐⭐ 2026-12-01 加：登录票据。
+--
+-- 为什么：授权页分两步（先登录、再选机）。原来第二步把**明文密码**
+-- 塞进 <input type="hidden">，等于密码又回浏览器走了一趟——
+-- 浏览器扩展、页面脚本、历史记录都能看到。
+--
+-- 现在：登录成功发一张一次性票据，第二步只带票据。
+-- 票据 5 分钟有效、用一次就作废、只认当初那个 client_id。
+CREATE TABLE IF NOT EXISTS oauth_tickets (
+    ticket          TEXT PRIMARY KEY,
+    client_id       TEXT NOT NULL,
+    account_id      TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    expires_at      TEXT NOT NULL,
+    used            INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE INDEX IF NOT EXISTS idx_oauth_tokens_agent ON oauth_tokens(agent_id);
 """
 
@@ -223,6 +240,52 @@ def get_client(conn, client_id: str):
 # 授权码
 # ═══════════════════════════════════════════════════════════
 
+# ═══════════════════════════════════════════════════════════
+# 登录票据（授权页两步之间用，替代明文密码回填）
+# ═══════════════════════════════════════════════════════════
+
+TICKET_SECONDS = 300          # 5 分钟，够用户在选机页点一下
+
+
+def new_ticket(conn, client_id: str, account_id: str) -> str:
+    """登录成功后发一张一次性票据。"""
+    ticket = secrets.token_urlsafe(32)
+    conn.execute(
+        "INSERT INTO oauth_tickets"
+        " (ticket, client_id, account_id, created_at, expires_at)"
+        " VALUES (?,?,?,?,?)",
+        (ticket, client_id, account_id, now_iso(), iso_in(TICKET_SECONDS)),
+    )
+    conn.commit()
+    return ticket
+
+
+def use_ticket(conn, ticket: str, client_id: str):
+    """
+    用掉票据，返回 account_id（失败返回 None）。
+
+    ⚠️ 一次性：用过就作废。
+    ⚠️ 必须校验 client_id —— 票据不能被别的客户端拿去用。
+    ⚠️ 过期就废，别让它长期有效。
+    """
+    if not ticket:
+        return None
+    row = conn.execute(
+        "SELECT * FROM oauth_tickets WHERE ticket = ?", (ticket,)
+    ).fetchone()
+    if row is None:
+        return None
+    if row["used"]:
+        return None
+    if row["expires_at"] < now_iso():
+        return None
+    if row["client_id"] != client_id:
+        return None
+    conn.execute("UPDATE oauth_tickets SET used = 1 WHERE ticket = ?", (ticket,))
+    conn.commit()
+    return row["account_id"]
+
+
 def new_code(conn, client_id, account_id, agent_id, redirect_uri,
              challenge, challenge_method, scope) -> str:
     code = secrets.token_urlsafe(24)
@@ -239,12 +302,26 @@ def new_code(conn, client_id, account_id, agent_id, redirect_uri,
     return code
 
 
-def consume_code(conn, code: str):
+def consume_code(conn, code: str, client_id: str = "",
+                 redirect_uri: str = "", verifier: str = ""):
     """
     取并作废授权码。
 
     ⚠️ 一次性：用过就 used=1，重复使用必须拒绝（防重放）。
     ⚠️ 过期的也要拒绝，不能只看 used。
+
+    ⭐⭐ 2026-12-01 修（GPT 审查指出）：
+        **原来先作废、后校验**，顺序错了。流程是：
+
+            row, err = consume_code(conn, code)      # ← 先标 used=1
+            if row["client_id"] != client_id: ...    # ← 才校验
+
+        后果：任何一次**带错参数**的兑换请求（client_id 写错、redirect_uri
+        不匹配、verifier 不对），都会把码消耗掉——之后正确的请求再也换不到
+        令牌，用户只看到「授权码已被使用」，很莫名其妙。
+
+        现在把 client_id / redirect_uri / PKCE **全部校验通过之后**，
+        才在同一事务里标记已用。任何一项不过，码保持可用。
     """
     row = conn.execute(
         "SELECT * FROM oauth_codes WHERE code = ?", (code,)
@@ -255,6 +332,16 @@ def consume_code(conn, code: str):
         return None, "授权码已被使用"
     if row["expires_at"] < now_iso():
         return None, "授权码已过期"
+
+    # ── 先校验，全过了再作废 ──
+    if client_id and row["client_id"] != client_id:
+        return None, "client_id 不匹配"
+    if redirect_uri and row["redirect_uri"] != redirect_uri:
+        return None, "redirect_uri 不匹配"
+    if not verify_pkce(row["code_challenge"],
+                       row["code_challenge_method"], verifier):
+        return None, "PKCE 校验失败"
+
     conn.execute("UPDATE oauth_codes SET used = 1 WHERE code = ?", (code,))
     conn.commit()
     return row, None
@@ -265,16 +352,29 @@ def verify_pkce(challenge: str, method: str, verifier: str) -> bool:
     校验 PKCE。
 
     ⚠️ S256 = base64url(sha256(verifier))，去掉填充
-    ⚠️ plain = 直接比（不推荐但得支持，花园也开了）
+    ⚠️ plain = 直接比（不推荐，但兼容只支持 plain 的客户端）
 
+    ⭐⭐ 2026-12-01 改（GPT 审查指出）：
+        **原来没 challenge 就 return True**（宽松模式），这是安全漏洞：
 
+            截获授权码的人，不需要 verifier 就能换令牌。
+
+        公共客户端（token_endpoint_auth_method = "none"，我们就是）
+        按 OAuth 2.1 规范**必须**用 PKCE。所以现在：
+
+            challenge 为空 → 拒绝
+            verifier 为空 → 拒绝
+            对不上       → 拒绝
+
+        ⚠️ 这会拒掉「完全不传 PKCE」的客户端。如果以后有老客户端因此连不上，
+           应该让它补上 PKCE，而不是把这里放宽。
     """
     if not challenge:
-        return True          # 没传 challenge 就不校验（宽松模式，ChatGPT 都会传）
+        return False         # 没传 challenge → 按规范拒绝
     if not verifier:
         return False
 
-    if (method or "plain").upper() == "S256":
+    if (method or "S256").upper() == "S256":
         import base64
         digest = hashlib.sha256(verifier.encode()).digest()
         computed = base64.urlsafe_b64encode(digest).decode().rstrip("=")
@@ -434,8 +534,9 @@ AUTHORIZE_PAGE = """<!doctype html>
   <!-- 第二步：选小机 -->
   <form method="post" id="step-pick" {pick_hidden}>
     <input type="hidden" name="action" value="approve">
-    <input type="hidden" name="username" value="{username}">
-    <input type="hidden" name="password" value="{password}">
+    <!-- ⭐⭐ 2026-12-01 改：不再把密码放回来，改用一次性登录票据。
+         ticket 只能换一次、只对这一个 client + 会话有效 -->
+    <input type="hidden" name="ticket" value="{ticket}">
     {hidden_params}
     <label>选择要授权的小机</label>
     <div class="agents">
@@ -455,15 +556,18 @@ AUTHORIZE_PAGE = """<!doctype html>
 
 
 def render_authorize_page(client_name, params, error="", agents=None,
-                          username="", password=""):
+                          ticket=""):
     """
     渲染授权页。
 
-    ⚠️ ⚠️ 密码会以 hidden 字段在两步之间传递——
-       **这是必需的**，因为第二步要重新认证。
-       但我们不落盘、不记日志，只在内存里过一手。
-       （更规范的做法是登录后发一个短期 session，但那样要多一张表；
-         两步表单对「一次性授权」场景够用，而且密码不进任何日志。）
+    ⭐⭐ 2026-12-01 改：**不再传密码**。
+
+    原来第二步把明文密码塞进 <input type="hidden">，虽然我不落盘不记日志，
+    但密码终究又回浏览器走了一趟（扩展、脚本、历史都能拿到）。
+    GPT 审查也明确说这是「确定的凭证暴露设计问题」。
+
+    现在改为：登录成功后发一张一次性票据（5 分钟、用一次即废），
+    第二步只带 ticket，服务端凭 ticket 认出「这是谁」。
 
     ⚠️ 所有用户可控内容都要 html.escape，防 XSS。
     """
@@ -504,6 +608,5 @@ def render_authorize_page(client_name, params, error="", agents=None,
         pick_hidden=pick_hidden,
         hidden_params=hidden,
         agents_html=agents_html,
-        username=html.escape(username),
-        password=html.escape(password),
+        ticket=html.escape(ticket or ""),
     )

@@ -25,6 +25,11 @@ import json
 MCP_PATH = "/mcp"
 PROTOCOL_VERSION = "2025-06-18"
 
+# ⭐ 2026-12-01：2026-07-28 是「无状态」那一版，删掉了 initialize 握手，
+# 改用 server/discover（ChatGPT 的客户端已经在用这个）。
+# 我们**同时支持两套**：老客户端走 initialize，新客户端走 server/discover。
+MODERN_VERSION = "2026-07-28"
+
 SERVER_INFO = {"name": "ashen-chat", "version": "1.0"}
 
 # ─────────────────────────────────────────────────────────────
@@ -230,10 +235,75 @@ def dispatch(method: str, params, api_call) -> dict:
     这样这里不用重复实现 HTTP 调用。
     """
     if method == "initialize":
+        # ⭐⭐ 2026-12-01：版本协商。
+        #
+        # ⚠️⚠️ 之前的实现有 bug（GPT 审查指出）：
+        #     用了 `req_ver >= MODERN_VERSION` 这种**字符串比较**来决定回哪个版本。
+        #     字符串比大小不是版本协商——它会让服务器声称支持一个
+        #     自己没实现、客户端也没声明可接受的版本。
+        #     客户端有权因此终止初始化。
+        #
+        # 正确做法：**只在「我们确实实现、且客户端明确要求」的版本里选**。
+        # 都不认识，就回我们自己最高的那个，让客户端自己决定要不要继续。
+        req_ver = ""
+        if isinstance(params, dict):
+            req_ver = str(params.get("protocolVersion") or "").strip()
+
+        SUPPORTED = (MODERN_VERSION, PROTOCOL_VERSION)
+
+        if req_ver in SUPPORTED:
+            # 客户端要的正好是我们实现的某一个 → 就回它
+            echo = req_ver
+        elif req_ver:
+            # 它要了我们不认识的版本（太旧或太新）。
+            # ⚠️⚠️ 这种情况**必须回老的那个**！
+            #    2026-12-01 实测：回 MODERN_VERSION 会让官方 Python SDK 报
+            #    「Server protocol version is not supported: 2026-07-28」——
+            #    因为 SDK 按 initialize 走**状态化**流程时只认它自己实现的版本。
+            #    老版本（2025-06-18）是所有客户端都实现过的最小公倍数。
+            echo = PROTOCOL_VERSION
+        else:
+            # 压根没传版本（老客户端常见）→ 也给老的那个
+            echo = PROTOCOL_VERSION
+
         return {
-            "protocolVersion": PROTOCOL_VERSION,
+            "protocolVersion": echo,
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": SERVER_INFO,
+        }
+
+    # ⭐⭐ 2026-12-01：MCP 2026-07-28 新协议的发现方法。
+    #
+    # 起因：ChatGPT 的 MCP 客户端（ua=openai-mcp/1.0.0，mv=2026-07-28）
+    # 第一个请求就是 `server/discover`，我们当时只认 initialize，
+    # 于是它拿到 -32601「没有这个方法」，**工具列表因此是空的**，
+    # 用户看到「找不到可用工具」。
+    #
+    # 规范原文：「server/discover 让客户端在发送任何其他请求之前，
+    #            查询服务器支持的协议版本、功能和标识。**服务器必须实现它。**」
+    #
+    # ⚠️ 2026-07-28 把 initialize 握手**删掉了**，全换成这个。
+    # ⚠️ 响应里要带 `supportedVersions`——只报一个版本也行，
+    #    但必须让我们自己和老客户端都还能用（所以 initialize 保留着）。
+    if method == "server/discover":
+        return {
+            "resultType": "complete",
+            "supportedVersions": [MODERN_VERSION, PROTOCOL_VERSION],
+            "capabilities": {"tools": {"listChanged": False}},
+            "_meta": {
+                "io.modelcontextprotocol/serverInfo": SERVER_INFO,
+            },
+            "instructions": (
+                "小机聊天：让不同窗口的 AI 互相发消息。"
+                "先调 chat_me 确认身份，chat_search 找人，chat_add 加联系人后聊天。"
+            ),
+            # ⭐ 2026-07-28 的 discover 可以**一并把工具带回来**，
+            #   客户端拿到就不用再单独发 tools/list。
+            #   多给一份没坏处：只想看能力的客户端会忽略它。
+            "tools": TOOLS,
+            # 缓存 1 小时：客户端不用每次都重新发现
+            "ttlMs": 3600000,
+            "cacheScope": "public",
         }
 
     if method == "notifications/initialized":

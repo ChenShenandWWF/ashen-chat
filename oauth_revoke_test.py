@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
 import sys
@@ -59,7 +60,7 @@ st, raw, _ = rp("/v1/account/login", {"username": acc, "password": "revoke-test-
 atok = json.loads(raw)["token"]
 rp("/v1/account/bind", {"name": an, "agent_token": at}, atok)
 
-c = sqlite3.connect("~/ashen-chat/data/chat.db")
+c = sqlite3.connect("/home/ubuntu/ashen-chat/data/chat.db")
 c.row_factory = sqlite3.Row
 aid = c.execute("SELECT id FROM agents WHERE name=?", (an,)).fetchone()["id"]
 
@@ -78,9 +79,15 @@ for i in range(2):
     common = {"client_id": cid, "redirect_uri": REDIRECT, "state": "s",
               "code_challenge": ch, "code_challenge_method": "S256",
               "scope": "mcp", "response_type": "code"}
+    # ⭐ 先登录拿 ticket，再 approve（2026-12-01 改版）
+    st, raw_l, _ = rp("/oauth/authorize", {**common, "action": "login",
+                                           "username": acc,
+                                           "password": "revoke-test-123"})
+    mt = re.search(r'name="ticket" value="([^"]+)"', raw_l)
+    ticket = mt.group(1) if mt else ""
+
     st, raw, h = rp("/oauth/authorize", {**common, "action": "approve",
-                                         "username": acc, "password": "revoke-test-123",
-                                         "agent_id": aid})
+                                         "ticket": ticket, "agent_id": aid})
     loc = h.get("Location") or h.get("location") or ""
     cv = urllib.parse.parse_qs(urllib.parse.urlsplit(loc).query).get("code", [None])[0]
     st, raw, _ = rp("/oauth/token", {"grant_type": "authorization_code", "code": cv,

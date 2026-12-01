@@ -7,6 +7,7 @@
    → 报「请求体不是合法 JSON」
 """
 import json
+import re
 import sqlite3
 import sys
 import urllib.error
@@ -105,9 +106,16 @@ if st != 200 or "选择要授权的小机" not in raw:
     print(f"     返回: {raw[:150]}")
 
 print("\n═══ 2. 表单提交授权 ═══")
+# ⭐ 先登录拿 ticket（2026-12-01 改版：第二步不收密码了）
+st, raw_l, _ = post("/oauth/authorize",
+                    {**common, "action": "login", "username": acc,
+                     "password": pw}, as_form=True)
+mt = re.search(r'name="ticket" value="([^"]+)"', raw_l)
+ticket = mt.group(1) if mt else ""
+
 st, raw, h = post("/oauth/authorize",
-                  {**common, "action": "approve", "username": acc,
-                   "password": pw, "agent_id": aid}, as_form=True)
+                  {**common, "action": "approve", "ticket": ticket,
+                   "agent_id": aid}, as_form=True)
 loc = h.get("Location") or h.get("location") or ""
 check("302 + code", st == 302 and "code=" in loc, f"HTTP {st} {loc[:60]}")
 if st != 302:

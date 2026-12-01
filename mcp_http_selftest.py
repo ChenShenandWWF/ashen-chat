@@ -150,18 +150,22 @@ def main():
     # ⭐ 2026-11-28 改：以前这里断言 GET 回 405。
     #    现在 GET 要回 SSE（小浅那类客户端先 GET 探一下，405 会让它直接放弃），
     #    详细的 SSE 断言在 sse_selftest.py，这里只确认「不再是 405」。
-    print("=== 7. GET /mcp 现在回 SSE，不再是 405 ===")
+    print("=== 7. GET /mcp 回 405（2026-12-01 改：不再开空 SSE 流）===")
+    # ⚠️ 为什么改：原来 GET 会开一条只发心跳注释的 SSE 流挂着，
+    #    浏览器和 ChatGPT 都等不到 data: 然后报 ERR_CONNECTION_CLOSED。
+    #    MCP 规范允许服务器不提供服务端推送时回 405。
+    req = urllib.request.Request(MCP, headers={"Accept": "text/event-stream"})
     try:
-        req = urllib.request.Request(MCP, headers={"Accept": "text/event-stream"})
-        with urllib.request.urlopen(req, timeout=2) as r:
-            check("GET /mcp 返回 200", r.status == 200, f"status={r.status}")
-            ct = r.headers.get("Content-Type", "")
-            check("Content-Type 是 SSE", "text/event-stream" in ct, ct)
+        with urllib.request.urlopen(req, timeout=5) as r:
+            check("GET /mcp 返回 405", r.status == 405, f"status={r.status}")
     except urllib.error.HTTPError as e:
-        check("GET /mcp 被拒（不该是 405 了）", False, f"status={e.code}")
-    except (TimeoutError, OSError):
-        # SSE 是长连接，超时正常——只要不是 405 就说明开着
-        check("GET /mcp 是长连接（读超时=正常）", True, "连接保持着没关")
+        check("GET /mcp 返回 405", e.code == 405, f"status={e.code}")
+        allow = e.headers.get("Allow", "")
+        check("带 Allow 头", "POST" in allow, allow)
+    except (TimeoutError, OSError) as e:
+        check("GET /mcp 返回 405", False, f"超时了（不该挂住）：{e}")
+
+
 
     print("=== 8. DELETE /mcp 应 204 ===")
     req = urllib.request.Request(MCP, method="DELETE")

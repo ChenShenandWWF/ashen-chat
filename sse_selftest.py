@@ -84,43 +84,43 @@ def sse_get(path, seconds=2.0, host=None, tls=False):
 
 
 def main():
-    print("=== 1. GET /mcp 不再是 405 ===")
+    # ⭐⭐ 2026-12-01 大改：GET /mcp 现在回 **405**，不再开空 SSE 流。
+    #
+    # 为什么改：原来 GET 会开一条只发 ": ping" 注释的流挂着。实测两个后果：
+    #   ① 浏览器打开带 /mcp 的页面会 ERR_CONNECTION_CLOSED
+    #   ② ChatGPT 探活 1 毫秒就 context canceled
+    # MCP 规范允许服务器不提供服务端推送时回 405，合规客户端会继续走 POST。
+    print("=== 1. GET /mcp 回 405（不再开空流）===")
     resp = sse_get("/mcp")
-    check("有 200 状态行", resp.startswith("HTTP/1.1 200"), resp.split("\r\n")[0])
-    check("Content-Type 是 text/event-stream",
-          "text/event-stream" in resp.lower(),
-          " ".join(ln for ln in resp.split("\r\n") if "content-type" in ln.lower()))
+    first = resp.split("\r\n")[0] if resp else "(空)"
+    check("状态是 405", "405" in first, first)
+    check("带 Allow 头（告诉对方只能用 POST）",
+          "allow:" in resp.lower(),
+          " ".join(ln for ln in resp.split("\r\n") if ln.lower().startswith("allow:")))
 
-    print("\n=== 2. ⭐ GET 流里没有 endpoint 事件、没有 data: ===")
-    check("没有 event: endpoint", "event: endpoint" not in resp, "有！那是老式 HTTP+SSE 的东西" if "event: endpoint" in resp else "")
-    check("也没有 data:（我们无主动推送）", "data:" not in resp, "有 data：" + resp[-100:] if "data:" in resp else "")
-    check("⭐ 立刻有至少一个字节（心跳不等 25 秒）", ": ping" in resp,
-          "探活时收不到字节会被判超时" if ": ping" not in resp else "")
+    print("\n=== 2. 响应体是空的（405 不该带内容）===")
+    body = resp.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in resp else ""
+    check("没有响应体", body.strip() == "", repr(body[:60]))
 
     print("\n=== 3. ⭐ 走 Caddy（模拟公网路径）===")
-    # ⚠️ HOST 还是占位符 → 跳过，不算失败（开源仓库里就是这样）
     if HOST == "YOUR_HOST":
         print("  ⏭️ 跳过：HOST 是占位符，本地跑请设 ASHEN_CHAT_HOST=你的域名")
     else:
-        # ⚠️ 用 curl + --resolve，不用手搓 TLS：
-        #    在服务器上解析自己的公网域名会失败（DNS 回环）；
-        #    手搓 ssl.wrap_socket 又会跟 Caddy 的 SNI/ALPN 打架（试过，会 internal error）。
-        #    curl 是现成的、行为确定的工具，别为了「纯 Python」硬写。
         try:
             out = subprocess.run(
-                ["curl", "-skN", "--http1.1", "-D", "-", "-o", "/dev/null",
-                 "--max-time", "3",
+                ["curl", "-sk", "--http1.1", "-D", "-", "-o", "/dev/null",
+                 "--max-time", "5",
                  f"https://{HOST}:{PORT}/chat/mcp",
                  "--resolve", f"{HOST}:{PORT}:127.0.0.1",
                  "-H", "Accept: text/event-stream"],
                 capture_output=True, text=True, timeout=10,
             ).stdout
-            check("Caddy 返回 200", "200 OK" in out, out.split("\n")[0] if out else "(无输出)")
-            check("Caddy 透传 SSE 类型", "text/event-stream" in out,
-                  "有" if "text/event-stream" in out else out[:100])
+            check("Caddy 返回 405", "405" in out, out.split("\n")[0] if out else "(无输出)")
             check("确实经过了 Caddy", "Via:" in out or "Caddy" in out, "Via 头")
         except Exception as e:
             check("Caddy GET", False, f"连不上：{e}")
+
+
 
     # ⭐⭐ 小浅 2026-11-28 最后一轮的建议：
     #   「最稳的是：POST 一律返回 application/json，不管 Accept 是什么。
