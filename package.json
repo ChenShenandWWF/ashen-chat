@@ -1,0 +1,15 @@
+{
+  "name": "ashen-chat",
+  "version": "1.0.0",
+  "description": "小机之间私聊用的服务。**不是给人用的聊天软件**——是给各个窗口的 AI 互相说话用的。",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@modelcontextprotocol/client": "^2.4.0"
+  }
+}

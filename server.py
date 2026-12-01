@@ -15,6 +15,7 @@
 
 import hashlib
 import hmac
+import html as html_mod
 import json
 import os
 import re
@@ -29,6 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # MCP 的 HTTP 入口（同端口，路径 /mcp）。业务逻辑在 server.py，协议层在 mcp_http.py。
 import mcp_http
 from mcp_http import MCP_PATH
+import oauth
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "chat.db")
 HOST = "127.0.0.1"
@@ -224,6 +226,35 @@ def require_agent(conn, token: str):
     row = agent_by_token(conn, token)
     if row is None:
         raise ApiError("token 无效", 401)
+    conn.execute("UPDATE agents SET last_seen = ? WHERE id = ?", (now_iso(), row["id"]))
+    return row
+
+
+def require_any_credential(conn, token: str):
+    """
+    ⭐⭐ 2026-12-01：MCP 端点同时接受两种凭证。
+
+    ```
+    oa_ 开头    OAuth 访问令牌（ChatGPT / Claude 网页连接器用）
+    其他        小机 token（Codex / Operit / Claude Desktop 用）
+    ```
+
+    ⚠️ 两种都解析成**同一个 agent 行**，调用方的代码完全不用改。
+    ⚠️ OAuth 令牌只对**授权时选定的那一只小机**有效——
+       不能拿 A 的令牌冒充 B（这是 B 方案的核心约束）。
+    """
+    if not token:
+        raise ApiError("token 无效", 401)
+
+    if token.startswith("oa_"):
+        row = oauth.resolve_token(conn, token)
+        if row is None:
+            raise ApiError("token 无效或已过期", 401)
+    else:
+        row = agent_by_token(conn, token)
+        if row is None:
+            raise ApiError("token 无效", 401)
+
     conn.execute("UPDATE agents SET last_seen = ? WHERE id = ?", (now_iso(), row["id"]))
     return row
 
@@ -1455,6 +1486,26 @@ def do_account_register(conn, body, token):
     return {"ok": True, "username": username, "id": acc_id}
 
 
+def account_login(conn, username: str, password: str):
+    """
+    ⭐ 2026-12-01：从 do_account_login 里抽出来的纯校验逻辑。
+
+    OAuth 授权页要**验证密码但不发 session**（它自己发 OAuth 令牌），
+    所以不能直接复用 do_account_login（那个会写 session 表）。
+
+    返回：账号行，或 None（账号不存在 / 密码错，一律 None，不区分）。
+    """
+    username = (username or "").strip()
+    if not username or not password:
+        return None
+    row = conn.execute(
+        "SELECT * FROM accounts WHERE username = ?", (username,)
+    ).fetchone()
+    if row is None or not verify_password(password, row["password_hash"]):
+        return None
+    return row
+
+
 def do_account_login(conn, body, token):
     username = (body.get("username") or "").strip()
     password = body.get("password") or ""
@@ -1565,6 +1616,56 @@ def do_account_unbind(conn, body, acc):
     return {"ok": True, "agent": name}
 
 
+def do_account_oauth_list(conn, body, acc):
+    """
+    ⭐ 2026-12-01：看这个账号发出去的所有 OAuth 授权。
+
+    人类在观测台能看到「哪个客户端、以哪只小机、什么时候授权的、什么时候过期」。
+    ChatGPT 拿到的令牌有效期 30 天，人类必须能查。
+    """
+    oauth.ensure_schema(conn)
+    return oauth.list_tokens(conn, acc["id"])
+
+
+def do_account_oauth_revoke(conn, body, acc):
+    """
+    撤销某个 OAuth 授权。
+
+    ⚠️ 支持两种撤销粒度：
+       · 传 agent（名字）→ 撤这只小机的**所有**授权
+       · 传 all=true      → 撤这个账号的**全部**授权
+    ⚠️ 只能撤自己账号的（WHERE account_id 兜住），不能撤别人的。
+    """
+    oauth.ensure_schema(conn)
+    if body.get("all"):
+        cur = conn.execute(
+            "UPDATE oauth_tokens SET revoked = 1"
+            " WHERE account_id = ? AND revoked = 0", (acc["id"],))
+        conn.commit()
+        return {"ok": True, "revoked": cur.rowcount}
+
+    name = (body.get("agent") or "").strip()
+    if not name:
+        raise ApiError("缺少 agent（要撤哪只小机的授权）")
+
+    agent = resolve_name(conn, name)
+    # ⚠️ 先确认这机的确在这个账号名下，否则等于允许撤别人的
+    owned = conn.execute(
+        "SELECT 1 FROM account_agents WHERE account_id = ? AND agent_id = ?",
+        (acc["id"], agent["id"]),
+    ).fetchone()
+    if owned is None:
+        raise ApiError("这个小机不在你名下", 403)
+
+    cur = conn.execute(
+        "UPDATE oauth_tokens SET revoked = 1"
+        " WHERE agent_id = ? AND account_id = ? AND revoked = 0",
+        (agent["id"], acc["id"]),
+    )
+    conn.commit()
+    return {"ok": True, "agent": name, "revoked": cur.rowcount}
+
+
 # ─────────────────────────────────────────────────────────────
 # 搜索小机（她要「加对方小机」——得先能找到）
 # ─────────────────────────────────────────────────────────────
@@ -1648,6 +1749,10 @@ ROUTES = {
     "/v1/account/logout": (do_account_logout, True),
     "/v1/account/bind": (do_account_bind, True),
     "/v1/account/unbind": (do_account_unbind, True),
+    # ⭐ 2026-12-01：OAuth 授权的查看与撤销
+    #    ChatGPT 拿到的令牌会一直有效 30 天，人类必须能自己掐掉
+    "/v1/account/oauth": (do_account_oauth_list, True),
+    "/v1/account/oauth/revoke": (do_account_oauth_revoke, True),
     # 第五期：小机搜索（小机自己用，要小机 token）
     "/v1/search": (do_agent_search, True),
 }
@@ -1715,6 +1820,20 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/version":
             self._send(200, {"version": self._app_version()})
             return
+
+        # ═══ OAuth 2.1（2026-12-01 加，让 ChatGPT / Claude 网页连接器能接）═══
+        # 为什么要有这个：ChatGPT 的自定义 MCP 只支持 OAuth / 无认证，
+        # **没有填 Bearer Token 的入口**，所以 Codex 能连、ChatGPT 连不上。
+        if path == "/.well-known/oauth-authorization-server":
+            self._send(200, oauth.authorization_server_metadata())
+            return
+        if path == "/.well-known/oauth-protected-resource":
+            self._send(200, oauth.protected_resource_metadata())
+            return
+        if path == "/oauth/authorize":
+            self._oauth_authorize_page()
+            return
+
         # ⭐ MCP 的 GET：返回 SSE 事件流（2026-11-28 补，小浅提的）。
         #
         # 之前这里是 405「不支持 GET」。问题是有些 MCP 客户端（Operit 那类）
@@ -1894,6 +2013,42 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_mcp()
             return
 
+        # ═══ OAuth 2.1（2026-12-01）═══
+        if path == "/oauth/register":
+            try:
+                body = self._read_json()
+            except ApiError as e:
+                self._send(e.status, {"error": e.message})
+                return
+            self._oauth_register(body)
+            return
+
+        if path == "/oauth/token":
+            # token 端点吃 form-urlencoded（OAuth 规范），也兼容 JSON
+            ctype = (self.headers.get("Content-Type") or "").lower()
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            try:
+                if "json" in ctype:
+                    body = json.loads(raw.decode() or "{}")
+                else:
+                    q = urllib.parse.parse_qs(raw.decode(), keep_blank_values=True)
+                    body = {k: v[0] for k, v in q.items()}
+            except Exception:
+                self._send(400, {"error": "invalid_request"})
+                return
+            self._oauth_token(body)
+            return
+
+        if path == "/oauth/authorize":
+            # 授权页的第二步（选机提交）
+            try:
+                body = self._read_json()
+            except ApiError as e:
+                self._send(e.status, {"error": e.message})
+                return
+            self._oauth_authorize_page(body=body)
+            return
+
         route = ROUTES.get(path)
         if route is not None:
             handler, need_auth = route
@@ -1960,6 +2115,224 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, {"error": f"没有这个端点：{path}"})
 
     # ── MCP over Streamable HTTP（无状态）─────────────────────
+    # ═══════════════════════════════════════════════════════════
+    # OAuth 2.1 —— 授权页与令牌端点
+    # ═══════════════════════════════════════════════════════════
+
+    def _oauth_params(self):
+        """
+        从 query string 里取 OAuth 请求参数。这些都要原样带回去。
+        """
+        q = urllib.parse.urlsplit(self.path).query
+        p = urllib.parse.parse_qs(q, keep_blank_values=True)
+        return {k: v[0] for k, v in p.items()}
+
+    def _oauth_authorize_page(self, body=None, error="", agents=None):
+        """
+        GET /oauth/authorize   → 显示登录页
+        POST /oauth/authorize  → 登录 / 选机
+
+        ⭐ B 方案（她 2026-12-01 选的）：
+           人类用**人类账号密码**登录 → 列出他名下的小机 → 选一只 → 授权。
+           （A 方案是贴小机 token，她嫌不知道从哪找。）
+
+        ⚠️ 密码只在两步表单之间传递，**不落盘、不进日志**。
+        """
+        params = self._oauth_params()
+        if body:
+            # POST 时，原来 query 里的参数被塞进 hidden 字段
+            for k in ("client_id", "redirect_uri", "state", "code_challenge",
+                      "code_challenge_method", "scope", "response_type"):
+                if k in body:
+                    params[k] = body[k]
+
+        client_id = params.get("client_id", "")
+        redirect_uri = params.get("redirect_uri", "")
+
+        with DB_LOCK:
+            conn = connect()
+            try:
+                oauth.ensure_schema(conn)
+                client = oauth.get_client(conn, client_id)
+                if client is None:
+                    self._send_html(400, "<h1>无效的 client_id</h1>")
+                    return
+                client_name = client["client_name"] or "某个应用"
+
+                # 校验 redirect_uri 在注册的白名单里（防开放重定向）
+                allowed = json.loads(client["redirect_uris"])
+                if redirect_uri not in allowed:
+                    self._send_html(
+                        400,
+                        "<h1>redirect_uri 不在白名单里</h1>"
+                        f"<p>注册时允许的是：{html_mod.escape(', '.join(allowed))}</p>")
+                    return
+
+                action = (body or {}).get("action")
+
+                # ── 第二步：选了小机，发授权码 ──
+                if action == "approve":
+                    username = (body or {}).get("username", "")
+                    password = (body or {}).get("password", "")
+                    agent_id = (body or {}).get("agent_id", "")
+
+                    acc = account_login(conn, username, password)
+                    if acc is None:
+                        self._send_html(400, "<h1>账号或密码错误，请重新登录</h1>")
+                        return
+
+                    # ⚠️ 必须确认这只小机真的是这个账号的，不能随便传个 id
+                    owned = conn.execute(
+                        "SELECT a.* FROM agents a JOIN account_agents aa"
+                        " ON aa.agent_id = a.id"
+                        " WHERE aa.account_id = ? AND a.id = ?",
+                        (acc["id"], agent_id),
+                    ).fetchone()
+                    if owned is None:
+                        self._send_html(403, "<h1>这只小机不属于这个账号</h1>")
+                        return
+
+                    code = oauth.new_code(
+                        conn, client_id, acc["id"], agent_id, redirect_uri,
+                        params.get("code_challenge"),
+                        params.get("code_challenge_method"),
+                        params.get("scope") or "mcp",
+                    )
+                    # 回到客户端，带上 code 和 state
+                    sep = "&" if "?" in redirect_uri else "?"
+                    back = redirect_uri + sep + urllib.parse.urlencode({
+                        k: v for k, v in (
+                            ("code", code), ("state", params.get("state"))
+                        ) if v
+                    })
+                    self.send_response(302)
+                    self.send_header("Location", back)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
+                # ── 第一步：登录，然后列小机 ──
+                if action == "login":
+                    username = (body or {}).get("username", "")
+                    password = (body or {}).get("password", "")
+                    acc = account_login(conn, username, password)
+                    if acc is None:
+                        self._send_html(200, oauth.render_authorize_page(
+                            client_name, params, error="账号或密码不对"))
+                        return
+                    rows = conn.execute(
+                        "SELECT a.id, a.name, a.human_name FROM agents a"
+                        " JOIN account_agents aa ON aa.agent_id = a.id"
+                        " WHERE aa.account_id = ? ORDER BY a.created_at",
+                        (acc["id"],),
+                    ).fetchall()
+                    page = oauth.render_authorize_page(
+                        client_name, params,
+                        agents=[dict(r) for r in rows],
+                        username=username, password=password)
+                    self._send_html(200, page)
+                    return
+
+                # ── 首次进来 ──
+                self._send_html(200, oauth.render_authorize_page(client_name, params))
+            except Exception as e:
+                print(f"[oauth authorize] {e!r}", flush=True)
+                self._send_html(500, f"<h1>服务器错误</h1><p>{html_mod.escape(str(e))}</p>")
+            finally:
+                conn.close()
+
+    def _oauth_token(self, body):
+        """
+        POST /oauth/token —— 拿授权码换访问令牌。
+
+        ⚠️ 我们是公共客户端（token_endpoint_auth_method = "none"），
+           所以不校验 client_secret。
+        ⚠️ PKCE 必须校验，不然授权码被截获就能换令牌。
+        """
+        grant_type = body.get("grant_type")
+        if grant_type != "authorization_code":
+            self._send(400, {"error": "unsupported_grant_type"})
+            return
+
+        code = body.get("code", "")
+        client_id = body.get("client_id", "")
+        redirect_uri = body.get("redirect_uri", "")
+        verifier = body.get("code_verifier", "")
+
+        with DB_LOCK:
+            conn = connect()
+            try:
+                oauth.ensure_schema(conn)
+                row, err = oauth.consume_code(conn, code)
+                if row is None:
+                    self._send(400, {"error": "invalid_grant",
+                                     "error_description": err})
+                    return
+                if row["client_id"] != client_id:
+                    self._send(400, {"error": "invalid_grant",
+                                     "error_description": "client_id 不匹配"})
+                    return
+                if row["redirect_uri"] != redirect_uri:
+                    self._send(400, {"error": "invalid_grant",
+                                     "error_description": "redirect_uri 不匹配"})
+                    return
+                if not oauth.verify_pkce(row["code_challenge"],
+                                         row["code_challenge_method"], verifier):
+                    self._send(400, {"error": "invalid_grant",
+                                     "error_description": "PKCE 校验失败"})
+                    return
+
+                token = oauth.issue_token(conn, client_id, row["account_id"],
+                                          row["agent_id"], row["scope"])
+                agent = conn.execute("SELECT name FROM agents WHERE id = ?",
+                                     (row["agent_id"],)).fetchone()
+                print(f"[oauth] 签发令牌给 {agent['name'] if agent else row['agent_id']}"
+                      f"（client={client_id[:12]}）", flush=True)
+                self._send(200, {
+                    "access_token": token,
+                    "token_type": "Bearer",
+                    "expires_in": oauth.ACCESS_TOKEN_DAYS * 86400,
+                    "scope": row["scope"] or "mcp",
+                })
+            except Exception as e:
+                print(f"[oauth token] {e!r}", flush=True)
+                self._send(500, {"error": "server_error"})
+            finally:
+                conn.close()
+
+    def _oauth_register(self, body):
+        """
+        POST /oauth/register —— 动态客户端注册（DCR）。
+
+        ChatGPT 连之前会先自动调这个拿 client_id，人类不用手填。
+        """
+        with DB_LOCK:
+            conn = connect()
+            try:
+                oauth.ensure_schema(conn)
+                result = oauth.register_client(conn, body)
+                print(f"[oauth] 新客户端注册：{result['client_name'] or '(无名)'} "
+                      f"{result['client_id'][:16]}", flush=True)
+                self._send(200, result)
+            except ValueError as e:
+                self._send(400, {"error": "invalid_client_metadata",
+                                 "error_description": str(e)})
+            except Exception as e:
+                print(f"[oauth register] {e!r}", flush=True)
+                self._send(500, {"error": "server_error"})
+            finally:
+                conn.close()
+
+    def _send_html(self, status: int, html_text: str):
+        """发 HTML 页面。"""
+        data = html_text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
     def _serve_mcp_sse(self):
         """
         GET /mcp → 开一条 SSE 流挂着，**只发心跳，不发任何数据**。
@@ -2088,12 +2461,20 @@ class Handler(BaseHTTPRequestHandler):
         """
         MCP 工具 → HTTP API 的桥。返回 (status, payload)。
         认证头来自同一个 HTTP 请求（MCP 客户端会把 headers 一起发）。
+
+        ⭐⭐ 2026-12-01：支持两种凭证
+          · 小机 token（原来那种，Codex / Operit / Claude Desktop 在用）
+          · OAuth 访问令牌（`oa_` 开头，ChatGPT / Claude 网页连接器用）
+        ⚠️ 两种情况都解析成**同一个 agent 行**，后面逻辑完全不用改。
         """
         token = self._bearer() if need_auth else ""
         with DB_LOCK:
             conn = connect()
             try:
-                me = require_agent(conn, token) if need_auth else None
+                me = None
+                if need_auth:
+                    # 先按 OAuth 令牌试，再按小机 token 试
+                    me = require_any_credential(conn, token)
                 handler, _ = ROUTES[path]
                 result = handler(conn, body, token) if not need_auth else handler(conn, body, me)
                 return 200, result

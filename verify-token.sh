@@ -13,6 +13,6 @@ echo "=== 2. SDK 带 token ==="
 ASHEN_CHAT_TOKEN="$TOK" node sdk-check.mjs 2>&1 | tail -4
 
 echo "=== 3. 走 Caddy 再验一次 ==="
-curl -s --max-time 10 -X POST https://YOUR_HOST/chat/v1/me \
+curl -s --max-time 10 -X POST https://YOUR_HOST:8443/chat/v1/me \
   -H "Authorization: Bearer $TOK"
 echo ""
