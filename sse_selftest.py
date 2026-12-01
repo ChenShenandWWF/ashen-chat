@@ -208,8 +208,10 @@ def main():
         )
         data = json.loads(body)
         has_result = "result" in data or "error" in data
-        steps.append(("tools/call 有响应", st == 200 and has_result))
-
+        # ⚠️ 2026-12-01：tools/call 不带 token 现在回 401（不是 200）。
+        #    这是让 OAuth 客户端在令牌过期时能自动重新授权的正确信号，
+        #    所以 200（带 token）和 401（没带，正常拒绝）都算有响应。
+        steps.append(("tools/call 有响应", st in (200, 401) and has_result))
         for label, ok in steps:
             check(f"  {label}", ok)
         check("⭐ 全程没发过 GET", all(ok for _, ok in steps))

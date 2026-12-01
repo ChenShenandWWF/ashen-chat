@@ -2502,6 +2502,57 @@ class Handler(BaseHTTPRequestHandler):
 
         payload = responses[0] if len(responses) == 1 else responses
 
+        # ⭐⭐ 2026-12-01：认证失败要**在 HTTP 层体现**，并带上 WWW-Authenticate。
+        #
+        # 为什么：OAuth 令牌 30 天就过期。如果过期后还是一律回 200 +
+        # JSON-RPC error，ChatGPT 只知道「工具调用失败」，**不知道要重新授权**，
+        # 连接会静默死掉，用户没有任何重连入口。
+        #
+        # MCP 授权规范（以及 OAuth 2.1）要求：
+        #   资源服务器在 401 时返回 `WWW-Authenticate: Bearer resource_metadata="..."`
+        #   客户端据此**自动重新走 OAuth 流程**。
+        #
+        # ⇒ 这样 30 天到期后，ChatGPT 会自己弹一次授权页，用户点一下就好。
+        unauthorized = False
+        for resp in (responses if isinstance(responses, list) else [responses]):
+            if not isinstance(resp, dict):
+                continue
+
+            # ⚠️ 错误信息有两个位置，都要看：
+            #   ① JSON-RPC 层（协议错、解析失败）→ resp["error"]["message"]
+            #   ② 工具执行层（鉴权失败、业务错）→ resp["result"]["content"][0]["text"]
+            #   2026-12-01 第一版只看 ①，结果 tools/call 的「token 无效或已过期」
+            #   藏在 ② 里，判断永远不命中 → 401 没发出去。
+            texts = []
+            err = resp.get("error")
+            if isinstance(err, dict):
+                texts.append(str(err.get("message", "")))
+            res = resp.get("result")
+            if isinstance(res, dict):
+                for item in (res.get("content") or []):
+                    if isinstance(item, dict):
+                        texts.append(str(item.get("text", "")))
+
+            blob = " ".join(texts)
+            if ("token 无效" in blob or "未登录" in blob
+                    or "token 已过期" in blob or "登录过期" in blob):
+                unauthorized = True
+                break
+
+        if unauthorized:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            # ⭐ 这一行就是「请重新授权」的信号
+            self.send_header(
+                "WWW-Authenticate",
+                f'Bearer resource_metadata="{self._site_base()}/'
+                f'.well-known/oauth-protected-resource"')
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         # ⭐⭐ POST **一律回 application/json**，不管 Accept 写了什么。
         #
         # 这是小浅 2026-11-28 最后一轮的建议，也是最稳的做法：
