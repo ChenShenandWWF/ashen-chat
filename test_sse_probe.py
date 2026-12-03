@@ -69,7 +69,7 @@ for line in d.split("\n")[:12]:
     print(f"    {line}")
 
 print("\n═══ 2. 走公网 443（HTTPS/HTTP2）═══")
-d2, t2 = raw_get("ashencat.icu", 443, "/mcp", h, use_tls=True, timeout=6)
+d2, t2 = raw_get("YOUR_HOST", 443, "/mcp", h, use_tls=True, timeout=6)
 print(f"  耗时 {t2:.2f}s")
 print(f"  收到 {len(d2)} 字符:")
 for line in d2.split("\n")[:12]:

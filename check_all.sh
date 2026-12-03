@@ -4,7 +4,7 @@ systemctl is-active caddy ashen-chat new-api
 echo
 echo "=== 关键端点 ==="
 for p in /.well-known/oauth-authorization-server /mcp /chat/health; do
-  code=$(curl -sk -o /dev/null -w "%{http_code}" "https://ashencat.icu$p" --max-time 8)
+  code=$(curl -sk -o /dev/null -w "%{http_code}" "https://YOUR_HOST$p" --max-time 8)
   echo "  $p -> $code"
 done
 echo

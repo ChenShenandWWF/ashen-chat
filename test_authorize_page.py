@@ -41,10 +41,10 @@ qs = urllib.parse.urlencode({
 })
 
 urls = [
-    ("授权页 (443)", "https://ashencat.icu/oauth/authorize?" + qs),
-    ("授权页 (8443)", "https://ashencat.icu:8443/oauth/authorize?" + qs),
-    ("元数据 (443)", "https://ashencat.icu/.well-known/oauth-authorization-server"),
-    ("/mcp (443)", "https://ashencat.icu/mcp"),
+    ("授权页 (443)", "https://YOUR_HOST/oauth/authorize?" + qs),
+    ("授权页 (8443)", "https://YOUR_HOST:8443/oauth/authorize?" + qs),
+    ("元数据 (443)", "https://YOUR_HOST/.well-known/oauth-authorization-server"),
+    ("/mcp (443)", "https://YOUR_HOST/mcp"),
 ]
 
 for label, u in urls:

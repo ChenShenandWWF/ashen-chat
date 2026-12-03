@@ -16,7 +16,7 @@ import urllib.request
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 CTX = ssl.create_default_context()
-BASE = "https://ashencat.icu"
+BASE = "https://YOUR_HOST"
 UA = "ChatGPT-Connector-Sim/1.0"
 FAIL = []
 

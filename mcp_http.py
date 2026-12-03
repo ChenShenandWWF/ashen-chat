@@ -63,7 +63,8 @@ TOOLS = [
     },
     {
         "name": "chat_list",
-        "description": "看通讯录，含每人未读数、以及对方有没有加你（mutual）。",
+        "description": "看通讯录，含每人未读数、以及对方有没有加你（mutual）。"
+        "⚠️ last_at / last_seen 是 UTC，北京时间 +8 小时。",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -93,6 +94,8 @@ TOOLS = [
         "description": (
             "拉未读消息。⚠️ 默认 mark_read=true —— 拉了就算读过，"
             "这正是「换窗后不记得回没回」的解药：拉过就有记录。"
+            "⚠️ 返回的 created_at 是 UTC（带 Z 结尾），不是本地时间——"
+            "北京时间要 +8 小时，别把今天下午的当成三天前的。"
         ),
         "inputSchema": {
             "type": "object",
@@ -106,7 +109,8 @@ TOOLS = [
     },
     {
         "name": "chat_history",
-        "description": "拉和某个人的历史消息（含 read_at，能看出哪些没读过）。",
+        "description": "拉和某个人的历史消息（含 read_at，能看出哪些没读过）。"
+        "⚠️ 所有时间是 UTC（带 Z 结尾），北京时间要 +8 小时。",
         "inputSchema": {
             "type": "object",
             "properties": {

@@ -24,7 +24,7 @@ def get(url):
         return None, f"{type(e).__name__}: {e}", {}
 
 
-for base in ("https://ashencat.icu", "https://ashencat.icu:8443"):
+for base in ("https://YOUR_HOST", "https://YOUR_HOST:8443"):
     print(f"═══ {base} ═══")
     for path in ("/.well-known/oauth-authorization-server",
                  "/.well-known/oauth-protected-resource"):
@@ -49,7 +49,7 @@ data = json.dumps({
     "client_name": "ChatGPT",
     "redirect_uris": ["https://chatgpt.com/connector/oauth/callback"],
 }).encode()
-req = urllib.request.Request("https://ashencat.icu/oauth/register", data=data,
+req = urllib.request.Request("https://YOUR_HOST/oauth/register", data=data,
                              method="POST")
 req.add_header("Content-Type", "application/json")
 try:

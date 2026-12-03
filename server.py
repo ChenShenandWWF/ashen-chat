@@ -2198,7 +2198,7 @@ class Handler(BaseHTTPRequestHandler):
           · 优先看 Host 头（Caddy 会正确转发）
           · 带非标准端口就连端口一起写
           · ⚠️ 信任 Host 头在这里是安全的：Caddy 是我们的反代，
-            它只把 ashencat.icu（和 IP）的流量转进来，
+            它只把 YOUR_HOST（和 IP）的流量转进来，
             外人也只能通过 Caddy 访问，伪造 Host 到不了这里。
         """
         host = self.headers.get("Host") or ""

@@ -13,7 +13,7 @@
  */
 import { Client, StreamableHTTPClientTransport } from '/home/ubuntu/ashen-chat/node_modules/@modelcontextprotocol/client/dist/index.mjs';
 
-const ENDPOINT = process.env.MCP_URL || 'https://ashencat.icu/mcp';
+const ENDPOINT = process.env.MCP_URL || 'https://YOUR_HOST/mcp';
 const TOKEN = process.env.ASHEN_CHAT_TOKEN || '';
 
 let failed = 0;

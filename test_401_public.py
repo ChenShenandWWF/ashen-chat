@@ -37,8 +37,8 @@ def probe(base, label):
 
 
 print("═══ 公网 401 头检查 ═══")
-a = probe("https://ashencat.icu", "443")
+a = probe("https://YOUR_HOST", "443")
 print()
-b = probe("https://ashencat.icu:8443", "8443")
+b = probe("https://YOUR_HOST:8443", "8443")
 print()
 print("✅ 两个入口都对" if (a and b) else "🔴 有问题")

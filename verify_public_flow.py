@@ -208,8 +208,8 @@ print(f"  绑定表记录: {'✅ 存在' if b else '❌ 不存在'}")
 print(f"准备：账号 {ACC} / 小机 {AGENT}")
 
 # ═══ 跑两个入口 ═══
-run_flow("https://ashencat.icu:8443", "8443")
-run_flow("https://ashencat.icu", "443")
+run_flow("https://YOUR_HOST:8443", "8443")
+run_flow("https://YOUR_HOST", "443")
 
 # ═══ 清理 ═══
 c.execute("DELETE FROM oauth_tokens WHERE agent_id = ?", (AID,))
